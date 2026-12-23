@@ -1,10 +1,17 @@
+#include "core/checkpoint.h"
+#include "gguf_writer.h"
 #include "models/qwen4/tp_plan.h"
+#include "models/qwen4/tp_shard.h"
 #include "test_support.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <functional>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -162,6 +169,130 @@ void test_unsupported() {
     SEPPIA_TEST_THROWS((void)q4::plan_tp_shard(g, 3, 0), std::runtime_error);
 }
 
+q4::TpGeometry tiny_geometry() {
+    q4::TpGeometry g{};
+    g.hidden = 64;
+    g.q_heads = 4;
+    g.kv_heads = 2;
+    g.head_dim = 32;
+    g.gdn_k_heads = 4;
+    g.gdn_v_heads = 8;
+    g.gdn_head_dim = 16;
+    g.experts = 4;
+    g.shared_inter = 64;
+    g.vocab = 8;
+    g.gdn_head_map = q4::TpHeadMap::tiled;
+    g.col_align = 32;
+    return g;
+}
+
+std::vector<float> coded_matrix(std::int64_t rows, std::int64_t cols) {
+    std::vector<float> v(static_cast<std::size_t>(rows * cols));
+    for (std::int64_t r = 0; r < rows; ++r) {
+        for (std::int64_t c = 0; c < cols; ++c) {
+            v[static_cast<std::size_t>(r * cols + c)] = static_cast<float>(r * 1000 + c);
+        }
+    }
+    return v;
+}
+
+void check_coded(const checkpoint::Bundle& b, const std::string& name, const q4::Spans& rows,
+                 std::int64_t cols, const q4::Spans& col_spans) {
+    const std::vector<float> got = b.read_f32(name);
+    const std::vector<std::int64_t> rs = expand(rows);
+    const std::vector<std::int64_t> cs =
+        col_spans.empty() ? expand(q4::Spans{{0, cols}}) : expand(col_spans);
+    SEPPIA_TEST_EQ(got.size(), rs.size() * cs.size());
+    for (std::size_t i = 0; i < rs.size(); ++i) {
+        for (std::size_t j = 0; j < cs.size(); ++j) {
+            SEPPIA_TEST_EQ(got[i * cs.size() + j], static_cast<float>(rs[i] * 1000 + cs[j]));
+        }
+    }
+}
+
+std::vector<std::byte> q8_column_blocks(std::span<const std::byte> full, std::int64_t rows,
+                                        std::int64_t cols, const q4::Spans& col_spans) {
+    constexpr std::size_t k_block_bytes = 34;
+    const std::size_t row_bytes = static_cast<std::size_t>(cols / 32) * k_block_bytes;
+    std::vector<std::byte> out;
+    for (std::int64_t r = 0; r < rows; ++r) {
+        for (const q4::Span& c : col_spans) {
+            const std::size_t off = static_cast<std::size_t>(r) * row_bytes +
+                                    static_cast<std::size_t>(c.begin / 32) * k_block_bytes;
+            const auto len = static_cast<std::size_t>(c.count / 32) * k_block_bytes;
+            out.insert(out.end(), full.begin() + static_cast<std::ptrdiff_t>(off),
+                       full.begin() + static_cast<std::ptrdiff_t>(off + len));
+        }
+    }
+    return out;
+}
+
+void test_apply_shard_gathers_gguf_bytes() {
+    const q4::TpGeometry g = tiny_geometry();
+    const std::int64_t key_dim = std::int64_t{g.gdn_k_heads} * g.gdn_head_dim;
+    const std::int64_t val_dim = std::int64_t{g.gdn_v_heads} * g.gdn_head_dim;
+    const std::int64_t qkv = 2 * key_dim + val_dim;
+    const std::int64_t attn_rows = (std::int64_t{2} * g.q_heads + 2 * g.kv_heads) * g.head_dim;
+    const auto u = [](std::int64_t v) { return static_cast<uint64_t>(v); };
+
+    test::TempDir tmp("seppia_qwen4_tp_shard");
+    const std::filesystem::path path = tmp.child("tiny.gguf");
+    uint64_t seed = 7;
+    test::GgufWriter w;
+    w.header(7, 0);
+    w.add_f32_tensor("blk.0.attn_qkv_gate.weight", {u(g.hidden), u(qkv + val_dim)},
+                     coded_matrix(qkv + val_dim, g.hidden));
+    w.add_f32_tensor("blk.0.ssm_conv1d.weight", {4, u(qkv)}, coded_matrix(qkv, 4));
+    w.add_f32_tensor("blk.0.ssm_a", {u(g.gdn_v_heads)}, coded_matrix(g.gdn_v_heads, 1));
+    w.add_det_q8_0_tensor("blk.0.ssm_out.weight", {u(val_dim), u(g.hidden)}, seed, 1.0f);
+    w.add_f32_tensor("blk.1.attn_qkv.weight", {u(g.hidden), u(attn_rows)},
+                     coded_matrix(attn_rows, g.hidden));
+    w.add_f32_tensor("blk.1.attn_output.weight", {u(g.q_heads * g.head_dim), u(g.hidden)},
+                     coded_matrix(g.hidden, std::int64_t{g.q_heads} * g.head_dim));
+    w.add_det_q8_0_tensor("blk.1.ffn_down_shexp.weight", {u(g.shared_inter), u(g.hidden)}, seed,
+                          1.0f);
+    w.emit_tensors(32);
+    w.write_to(path);
+
+    checkpoint::Bundle b(path);
+    const std::vector<std::byte> out_full = b.read_bytes("blk.0.ssm_out.weight");
+    const std::vector<std::byte> down_full = b.read_bytes("blk.1.ffn_down_shexp.weight");
+    const q4::TpShard s = q4::plan_tp_shard(g, 2, 1);
+    q4::apply_tp_shard(b, g, s, 2);
+
+    check_coded(b, "blk.0.attn_qkv_gate.weight", s.gdn_qkvz_rows, g.hidden, {});
+    check_coded(b, "blk.0.ssm_conv1d.weight", s.gdn_qkv_rows, 4, {});
+    check_coded(b, "blk.0.ssm_a", s.gdn_v_heads_pick, 1, {});
+    check_coded(b, "blk.1.attn_qkv.weight", s.attn_qkv_rows, g.hidden, {});
+    check_coded(b, "blk.1.attn_output.weight", q4::Spans{{0, g.hidden}},
+                std::int64_t{g.q_heads} * g.head_dim, s.attn_o_cols);
+    SEPPIA_TEST_CHECK(b.read_bytes("blk.0.ssm_out.weight") ==
+                      q8_column_blocks(out_full, g.hidden, val_dim, s.gdn_out_cols));
+    SEPPIA_TEST_CHECK(b.read_bytes("blk.1.ffn_down_shexp.weight") ==
+                      q8_column_blocks(down_full, g.hidden, g.shared_inter, s.shared_down_cols));
+    const auto& out_ti = b.require("blk.0.ssm_out.weight");
+    SEPPIA_TEST_EQ(out_ti.shape.front(), q4::span_total(s.gdn_out_cols));
+    SEPPIA_TEST_EQ(out_ti.shape.back(), std::int64_t{g.hidden});
+}
+
+void test_local_config() {
+    ModelConfig m{};
+    m.q_heads = 16;
+    m.kv_heads = 2;
+    m.gdn_k_heads = 16;
+    m.gdn_v_heads = 32;
+    m.shared_inter_size = 512;
+    m.experts = 256;
+    const q4::TpShard s = q4::plan_tp_shard(qwen4_geometry(q4::TpHeadMap::tiled), 2, 0);
+    const ModelConfig local = q4::tp_local_config(m, s);
+    SEPPIA_TEST_EQ(local.q_heads, 8);
+    SEPPIA_TEST_EQ(local.kv_heads, 1);
+    SEPPIA_TEST_EQ(local.gdn_k_heads, 8);
+    SEPPIA_TEST_EQ(local.gdn_v_heads, 16);
+    SEPPIA_TEST_EQ(local.shared_inter_size, 256);
+    SEPPIA_TEST_EQ(local.experts, 256);
+}
+
 }  // namespace
 
 int main() {
@@ -169,5 +300,7 @@ int main() {
         test_partitions_and_head_maps();
         test_tp2_tiled_spans();
         test_unsupported();
+        test_apply_shard_gathers_gguf_bytes();
+        test_local_config();
     });
 }

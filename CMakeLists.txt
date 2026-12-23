@@ -309,6 +309,7 @@ seppia_static_library(seppia_model_qwen4_host
   src/models/qwen4/probe.cpp
   src/models/qwen4/prompt.cpp
   src/models/qwen4/tp_plan.cpp
+  src/models/qwen4/tp_shard.cpp
 )
 target_link_libraries(seppia_model_qwen4_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text)
 target_link_libraries(seppia_model_qwen4_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
