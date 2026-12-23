@@ -2448,8 +2448,11 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     auto shared_gate = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate_inp.rows);
     const kernels::moe::SharedExpert sh_spec{lw.moe.shared_gate, lw.moe.shared_up,
                                              lw.moe.shared_down, shared_out.data};
+    const bool tp_on = tp_.active();
+    SEPPIA_CHECK(!tp_on || (!use_spill_moe && !cache.active()),
+                 "qwen4 tp: routed experts must be fully GPU resident");
     const bool use_sh9 =
-        !use_prefill_moe && piggyback_gate && !cache.active() &&
+        !tp_on && !use_prefill_moe && piggyback_gate && !cache.active() &&
         kernels::moe::supports_fused_s8tc_shared_decode(lw.moe.experts, sh_spec, tokens, shape);
     const bool fused_s8tc = !use_prefill_moe && can_s8tc;
     const bool fused_nvfp4 = !use_prefill_moe && !fused_s8tc && can_nvfp4;
@@ -2475,6 +2478,27 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             moe_acc = c.alloc<float>(tokens, hidden);
         }
     }
+    const auto tp_partial = tp_on ? c.alloc<float>(tokens, hidden) : nn::Tensor<float>{};
+    const auto tp_block =
+        tp_on ? c.alloc<__nv_bfloat16>(tokens, hidden) : nn::Tensor<__nv_bfloat16>{};
+    auto tp_combine = [&](const kernels_q4::TpMoePartialArgs& routed, const float* norm_w,
+                          nn::Tensor<__nv_bfloat16> norm_out, bool want_q8) {
+        kernels_q4::TpMoePartialArgs pa = routed;
+        pa.shared_out = shared_out.data;
+        pa.shared_gate_logit = shared_gate.data;
+        pa.out = tp_partial.data;
+        pa.tokens = tokens;
+        pa.hidden = hidden;
+        kernels_q4::tp_moe_partial(pa, c.stream);
+        tp_all_reduce(c, {.in_f32 = tp_partial.data,
+                          .out_bf16 = tp_block.data,
+                          .elems = static_cast<std::int64_t>(tp_partial.numel())});
+        const auto q8 = q8_scratch_if(want_q8 && norm_w != nullptr && norm_out.data != nullptr);
+        return kernels_q4::hc_post_combine(hc_state.data, nullptr, tp_block.data, nullptr,
+                                           nullptr, inject_w, norm_w, norm_out.data, tokens,
+                                           hidden, hc_count, model_.rms_norm_eps, c.stream, q8.qs,
+                                           q8.ds, cvec_dir);
+    };
     const bool shared_swiglu_q8 =
         kernels::dense::can_gemv_swiglu_q8(lw.moe.shared_gate, lw.moe.shared_up, tokens);
     const bool shared_down_q8 = kernels::dense::can_prepare_q8_1(lw.moe.shared_down, tokens);
@@ -2608,6 +2632,12 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         run_router_chunked(x.data, tokens, lw.moe.router_w, top_idx.data, top_wts.data, shape, rws,
                            piggyback_gate, lw.moe.shared_gate_inp.data, shared_gate.data,
                            cfg_.facts, cfg_.profile.precision.paths, c.stream);
+        if (tp_on) {
+            kernels_q4::tp_mask_experts(top_idx.data, top_wts.data, tokens * shape.top_k,
+                                        static_cast<int>(tp_.experts.begin),
+                                        static_cast<int>(tp_.experts.begin + tp_.experts.count),
+                                        c.stream);
+        }
         if (mask_inactive_rows && tokens > 1 && !cache.active() &&
             state_->step_in_dev != nullptr) {
             kernels_q4::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
@@ -2637,7 +2667,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
         const float* moe_slots_f32 = nullptr;
         const bool fused_nvfp4_hc_write =
-            fused_nvfp4_combine && next_norm_w == nullptr && cvec_dir == nullptr &&
+            !tp_on && fused_nvfp4_combine && next_norm_w == nullptr && cvec_dir == nullptr &&
             hc_count == k_hc_count && shared_out.cols == hidden && shared_gate.cols == 1;
         if (use_exl3_v2) {
             moe_slots_f32 = kernels::moe::exl3_up_down_slots(
@@ -2692,6 +2722,17 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 run_shared(c);
             }
         }
+        if (tp_on) {
+            next_hc_q8_ready = tp_combine(
+                {.slots_f32 = moe_slots_f32,
+                 .slot_idx = exec_idx,
+                 .top_k = shape.top_k,
+                 .experts = shape.experts,
+                 .acc_f32 = moe_slots_f32 != nullptr ? nullptr : moe_acc.data},
+                next_norm_w, hc_norm_out, want_next_hc_q8);
+            if (hc_cache != nullptr) hc_cache->valid = false;
+            return;
+        }
         if (fused_nvfp4_hc_write) {
             kernels::moe::down_nvfp4_bf16tc_hc_write(
                 reinterpret_cast<const uint16_t*>(up_act.data), tokens, exec_idx, top_wts.data,
@@ -2735,6 +2776,19 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         }
         spill_stage_ptr = &spill_stage;
         spill_top_idx = c.alloc<int32_t>(tokens, shape.top_k);
+    }
+    if (tp_on) {
+        auto moe_bf16 = tp_.leader() ? c.alloc<__nv_bfloat16>(tokens, hidden)
+                                     : nn::Tensor<__nv_bfloat16>{};
+        if (tp_.leader()) {
+            moe.prefill(c, x, nullptr, moe_bf16, {}, cache_ptr, RouterScore::softmax, nullptr,
+                        nullptr, nullptr);
+        }
+        if (!c.is_measuring()) {
+            (void)tp_combine({.acc_bf16 = moe_bf16.data}, next_norm_w, hc_norm_out, false);
+        }
+        if (hc_cache != nullptr) hc_cache->valid = false;
+        return;
     }
     if (hc_cache != nullptr && moe.can_prefill_routed(tokens, cache_ptr, spill_stage_ptr)) {
         auto wts = c.alloc<float>(tokens, shape.top_k);
@@ -2831,7 +2885,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                             x_q8_ready, hc_cache);
         const weights::Dense& attn_out_w = lw.full_attn ? lw.qsa.o : lw.gdn.out;
         const bool use_hc_write =
-            hc_cache == nullptr && !is_prefill && hc_count == k_hc_count &&
+            !tp_.active() && hc_cache == nullptr && !is_prefill && hc_count == k_hc_count &&
             kernels::dense::supports_fp8_a16(attn_out_w, tokens) &&
             hc_uses_norm_down_fp8(lw.hc_mlp, tokens, hidden, eff_hc_lowrank(model_), true);
         const kernels_q4::HcWriteSpec hc_write_spec{hc_state.data, inj_ptr};
@@ -2843,6 +2897,9 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                                 block_table, prefill_slices, batch_slots, hc_write_ptr)
                 : run_gdn_layer(c, lw, gdn_index(layer_idx, full_iv), x, x_q8_ready, is_prefill,
                                 deferred, slot_id, prefill_slices, batch_slots, hc_write_ptr);
+        tp_all_reduce(c, {.in_bf16 = attn_out.data,
+                          .out_bf16 = attn_out.data,
+                          .elems = static_cast<std::int64_t>(attn_out.numel())});
         hc_q8_valid = false;
         if (hc_cache != nullptr) {
             kernels_q4::HcReadPrefillArgs ra{};
@@ -3628,7 +3685,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
     const int short_bucket_rows =
         static_cast<int>(pick_step_row_bucket(total, cfg_.facts.vram_bytes));
-    if (!has_images && paged && req.start_pos > 0 && total <= 16 && !req.cancel.is_requested() &&
+    if (!has_images && paged && req.start_pos > 0 && total <= 16 &&
+        !tp_agree_flag(req.cancel.is_requested()) &&
         state_->batch_pool_initialized && (!state_->has_ple || use_uva_ple) &&
         short_bucket_rows <= state_->batch_logits_rows && state_->dev_batch_tokens != nullptr &&
         state_->host_batch_tokens_pinned != nullptr) {
@@ -3827,7 +3885,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     float* last_logits_ptr = nullptr;
     log::progress("prefill", "done=0 total=" + std::to_string(total));
     while (done < total) {
-        if (req.cancel.is_requested()) {
+        if (tp_agree_flag(req.cancel.is_requested())) {
             if (prefetched_slot >= 0) state_->ple_prefetch.cancel_pending();
             return PrefillResult{nullptr, done, true};
         }
@@ -3926,7 +3984,7 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
         const int n = static_cast<int>(req.tokens.size());
         const int b_rows = static_cast<int>(pick_step_row_bucket(n, cfg_.facts.vram_bytes));
         if (!req.images.empty() || req.page_ids.empty() || req.start_pos <= 0 || n <= 0 ||
-            n > 16 || req.cancel.is_requested() || b_rows > state_->batch_logits_rows ||
+            n > 16 || tp_agree_flag(req.cancel.is_requested()) || b_rows > state_->batch_logits_rows ||
             (req.slot_id != 0 && req.slot_id >= state_->batch_logits_rows)) {
             all_small_graphed = false;
         }

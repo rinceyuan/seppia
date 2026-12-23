@@ -785,12 +785,15 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen4/kernels/hc_cluster.cu
     src/models/qwen4/kernels/ops.cu
     src/models/qwen4/kernels/slots.cu
+    src/models/qwen4/kernels/tp.cu
     src/models/qwen4/load.cpp
     src/models/qwen4/mtp/forward.cpp
     src/models/qwen4/mtp/load.cpp
     src/models/qwen4/mtp/slots.cpp
     src/models/qwen4/qwen4.cpp
     src/models/qwen4/spec.cpp
+    src/models/qwen4/tp.cpp
+    src/models/qwen4/tp_runtime.cpp
   )
   target_link_libraries(seppia_model_qwen4 PUBLIC
     seppia_model_qwen4_host
@@ -799,6 +802,8 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_lora
     seppia_kernels_gdn
     seppia_kernels_control
+    seppia_kernels_comm
+    seppia_gpu_cuda
   )
 
   seppia_static_library(seppia_model_deepseek

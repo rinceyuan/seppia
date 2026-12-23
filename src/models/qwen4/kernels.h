@@ -53,6 +53,27 @@ using hybrid_ops::zero_inactive_rows_bf16;
 void broadcast_hc_init(const __nv_bfloat16* embed, __nv_bfloat16* hc_state, int tokens, int hidden,
                        int hc_count, cudaStream_t stream);
 
+// layout: expert parallel; router picks outside [expert_begin, expert_end) become (-1, 0).
+void tp_mask_experts(int32_t* top_idx, float* top_wts, int count, int expert_begin,
+                     int expert_end, cudaStream_t stream);
+
+// layout: one rank's MoE block partial [tokens][hidden] f32 = routed (slots, f32 or bf16
+// accumulator) + sigmoid(shared_gate_logit) * shared_out, summed across ranks afterwards.
+struct TpMoePartialArgs {
+    const float* slots_f32 = nullptr;
+    const int32_t* slot_idx = nullptr;
+    int top_k = 0;
+    int experts = 0;
+    const float* acc_f32 = nullptr;
+    const __nv_bfloat16* acc_bf16 = nullptr;
+    const __nv_bfloat16* shared_out = nullptr;
+    const __nv_bfloat16* shared_gate_logit = nullptr;
+    float* out = nullptr;
+    int tokens = 0;
+    int hidden = 0;
+};
+void tp_moe_partial(const TpMoePartialArgs& args, cudaStream_t stream);
+
 bool hc_silu_div_and_inject(const __nv_bfloat16* src, const __nv_bfloat16* raw_inject,
                             __nv_bfloat16* lo_out, float* inject_out, int tokens, int lo_dim,
                             int hc_count, bool merged_inject, cudaStream_t stream,

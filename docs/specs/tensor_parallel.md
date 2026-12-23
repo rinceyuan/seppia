@@ -1,7 +1,26 @@
 # Tensor parallel decode over peer-linked GPUs (TP2)
 
-Status: on `feat/tp2-nvlink`, Wave A (comm layer) and the Wave B shard planner landed; weight
-gather, runtime (C) and fusions (D) are planned.
+Status: on `feat/tp2-nvlink`, Waves A-C landed: `seppia serve MODEL.gguf --device 2 --tp-peers 3`
+runs Qwen4 TP2. Without a drafter, 2x RTX A6000 NV4 decode 202 tok/s vs 172 tok/s on one card,
+with every fused out-proj/MoE write path still disabled under TP. Fusions (D) are next.
+
+## Runtime (Wave C)
+
+- `TpRuntime` (models/qwen4/tp_runtime) is the `ModelRuntime` the engine sees. It owns one
+  `Qwen4Runtime` per rank (rank 0 on the caller's thread, peers on `TpWorker` threads with their
+  device set), the `PeerGroup`, and forwards every state-changing call to all ranks (SPMD).
+  Queries and results come from rank 0; peer logits buffers are aliased to rank 0's.
+- Ranks load their shard (`RuntimeConfig::tp_rank/tp_ranks`, `tp_local_config`), so kernels run
+  on local head counts unchanged. Routed experts stay resident; `tp_mask_experts` drops
+  non-local picks after the router (EP), and prefill MoE runs routed experts on rank 0 only.
+- Two all-reduces per layer: the mixer out-proj output (bf16, in place) and the MoE block partial
+  `routed + sigmoid(gate) * shared` (`tp_moe_partial`, f32 in, bf16 out) before
+  `hc_post_combine`. Paths that write `hc_state` inside the out-proj or MoE kernels are off.
+- Host determinism: `TpAgree` carries rank 0's host decisions (cancel, `on_tokens` and hook
+  results, sampler seed, draft-cost timings) to peers in program order, so ranks issue the same
+  collectives. Peers get their own drafter replica (`ModelRuntime::bind_peer_drafter`).
+- Ranks must be on different GPUs: on one GPU a spinning collective can starve the peer's
+  persistent kernels.
 
 ## Goal
 

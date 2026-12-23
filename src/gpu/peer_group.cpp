@@ -16,14 +16,11 @@ namespace comm = kernels::comm;
 
 constexpr std::size_t k_counter_words = 2;
 
-void require_distinct(std::span<const int> devices) {
+void require_valid(std::span<const int> devices) {
     SEPPIA_CHECK(!devices.empty() && devices.size() <= static_cast<std::size_t>(comm::k_max_ranks),
                  "PeerGroup: need 1.." + std::to_string(comm::k_max_ranks) + " devices");
-    std::vector<int> sorted(devices.begin(), devices.end());
-    std::sort(sorted.begin(), sorted.end());
-    SEPPIA_CHECK(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end() &&
-                     sorted.front() >= 0,
-                 "PeerGroup: devices must be distinct and non-negative");
+    SEPPIA_CHECK(*std::min_element(devices.begin(), devices.end()) >= 0,
+                 "PeerGroup: devices must be non-negative");
 }
 
 bool enable_peer(int from, int to) {
@@ -82,7 +79,7 @@ std::string describe_peer_links(std::span<const int> devices) {
 }
 
 PeerGroup PeerGroup::create(std::span<const int> devices, std::int64_t max_elems) {
-    require_distinct(devices);
+    require_valid(devices);
     SEPPIA_CHECK(max_elems > 0, "PeerGroup: max_elems must be positive");
     PeerGroup g;
     g.devices_.assign(devices.begin(), devices.end());

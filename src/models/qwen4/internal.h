@@ -26,6 +26,7 @@
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/kernels/ple_tree.h"
 #include "models/qwen4/ple.h"
+#include "models/qwen4/tp.h"
 #include "models/common/vision/vit_merger.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -665,7 +666,7 @@ inline void record_host_slot_page(State& st, int slot_id, int logical_page, int 
 }
 
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
-                                      Stream stream);
+                                      Stream stream, const TpSplit* tp = nullptr);
 
 class Qwen4Runtime final : public ModelRuntime {
   public:
@@ -776,6 +777,9 @@ class Qwen4Runtime final : public ModelRuntime {
     }
     std::size_t measure_prefill_scratch_bytes(int m_chunk) const;
     std::size_t measure_step_scratch_bytes(const StepGraphKey& key) const;
+    void bind_tp(const TpBinding& tp) noexcept { tp_ = tp; }
+    const std::optional<TpSplit>& tp_split() const noexcept { return tp_split_; }
+    const TpBinding& tp() const noexcept { return tp_; }
     KvMemoryStats kv_memory_stats() const noexcept override {
         KvMemoryStats out{};
         if (!state_) return out;
@@ -795,6 +799,11 @@ class Qwen4Runtime final : public ModelRuntime {
 
   private:
     friend class MtpDrafter;
+
+    std::uint64_t tp_agree_u64(std::uint64_t value) const;
+    bool tp_agree_flag(bool value) const { return tp_agree_u64(value ? 1u : 0u) != 0; }
+    double tp_agree_f64(double value) const;
+    void tp_all_reduce(nn::Ctx& c, const kernels::comm::AllReduceArgs& args) const;
 
     nn::Linear make_linear(const weights::Dense& w) const noexcept;
     nn::LmHead make_lm_head() const noexcept;
@@ -955,6 +964,8 @@ class Qwen4Runtime final : public ModelRuntime {
     draft::DraftPolicy solo_draft_policy_{};
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
+    std::optional<TpSplit> tp_split_;
+    TpBinding tp_{};
 };
 
 }  // namespace seppia::models::qwen4

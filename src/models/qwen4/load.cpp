@@ -2720,7 +2720,7 @@ uint64_t hash_extra_files(uint64_t h, std::span<const std::filesystem::path> ext
 }
 
 CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConfig& model,
-                                       Stream stream) {
+                                       Stream stream, const TpSplit* tp) {
     std::vector<std::filesystem::path> extra = cfg.extra_weights;
     const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
     if (has_ple_override) {
@@ -2730,6 +2730,11 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                               checkpoint::BundleOptions{.allow_override = has_ple_override});
     if (cfg.verify_pack && !bundle.verify_all_packs()) {
         throw std::runtime_error("qwen4 load: Pack v3 SHA-256 verification failed");
+    }
+    if (tp != nullptr && tp->shard.ranks > 1) {
+        SEPPIA_CHECK(bundle.container() == weights::Container::gguf && cfg.loras.empty(),
+                     "qwen4 load: tensor parallel needs a GGUF checkpoint without LoRA");
+        apply_tp_shard(bundle, tp->geometry, tp->shard, model.num_layers);
     }
     std::vector<std::array<uint8_t, 32>> pack_ids = bundle.pack_ids();
     cuda::Uploader uploader;
@@ -3323,8 +3328,8 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
 }  // namespace
 
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
-                                      Stream stream) {
-    CheckpointLoad loaded = load_checkpoint_weights(cfg, model, stream);
+                                      Stream stream, const TpSplit* tp) {
+    CheckpointLoad loaded = load_checkpoint_weights(cfg, model, stream, tp);
     std::unique_ptr<Weights> w = std::move(loaded.weights);
 
     if (model.ple_layer_idx >= 0) {
