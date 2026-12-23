@@ -1,6 +1,7 @@
 # Tensor parallel decode over peer-linked GPUs (TP2)
 
-Status: Wave A (comm layer) landed on `feat/tp2-nvlink`; Waves B-D are planned.
+Status: on `feat/tp2-nvlink`, Wave A (comm layer) and the Wave B shard planner landed; weight
+gather, runtime (C) and fusions (D) are planned.
 
 ## Goal
 
@@ -28,7 +29,7 @@ low-latency all-reduce that lives inside CUDA graphs. No QEngine source is copie
 Every layer emits two partials (mixer out-proj and MoE+shared) that are summed with one
 all-reduce each before `hc_post_combine`. 40 layers -> 80 all-reduces per forward.
 
-## Communication layer (Wave A)
+## Communication layer (Wave A, landed)
 
 `kernels/comm/all_reduce.{h,cu}` and `gpu/peer_group.{h,cpp}`.
 
@@ -51,13 +52,31 @@ all-reduce each before `hc_post_combine`. 40 layers -> 80 all-reduces per forwar
 
 Gate: L0 test `kernels_comm_all_reduce` checks exact sums, rank bit-identity, chunking,
 mixed sizes back to back and graph replay; it prints in-graph latency for 1/4/16 rows of
-2048 values.
+2048 values. 2x RTX A6000 NV4: 3.17 / 3.56 / 5.09 us per collective against a 2.45 us
+one-rank kernel floor.
+
+## Shard planner (Wave B, landed)
+
+`models/qwen4/tp_plan.{h,cpp}` (pure host): `plan_tp_shard()` returns, per rank, the global
+row/column spans of every split tensor in local order. Under the GGUF tiled GDN head map
+(v head j -> k head j % K) rank r keeps k heads `[rK/R, (r+1)K/R)` and v heads in `V/K` runs,
+which keeps the tiled map on local dims; grouped maps keep one contiguous run. Gated attention
+stores q and gate interleaved per head (`2 * head_dim` rows), so q heads stay contiguous.
+`tp_unsupported_reason()` rejects TP3/TP4 for Qwen4 (2 kv heads) and column cuts that miss a
+quant block boundary.
+
+Loading plan: on 48 GB cards the Q4_K_M GPU weights (~21 GB) fit per rank, so the first cut
+loads full tensors per rank and derives the local tensors from them. Single contiguous row
+spans become `weights::slice_rows()` views; multi-span rows (GDN q/k/v/z picks) and column
+cuts (`ssm_out`, `attn_output`, `ffn_down_shexp`) are gathered into new row-major buffers
+before any `s8tc` repack. Routed experts stay resident and EP is a routing mask. Physical
+sharding (halving per-rank weight VRAM for longer context) follows once the runtime works.
 
 ## Waves
 
-- A. Comm layer (this change).
-- B. Shard planner (pure host, CPU-tested), per-rank `ModelConfig`, sharded GGUF load,
-  per-rank memory plan and qcache key, `--tp N --devices a,b` options.
+- A. Comm layer (landed).
+- B. Shard planner (landed); weight gather of multi-span rows and column cuts, per-rank
+  `ModelConfig`, per-rank memory plan and qcache key, `--tp N --devices a,b` options.
 - C. Runtime: per-rank state and graphs, all-reduce at the two insertion points of
   `run_layer`, fused paths that write `hc_state` directly disabled under TP, vocab-parallel
   head, paired graph launch, `seppia validate` parity with TP1.
