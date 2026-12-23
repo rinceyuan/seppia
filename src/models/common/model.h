@@ -206,6 +206,12 @@ class ModelRuntime {
         return {};
     }
     virtual void bind_peer_drafter(int /*peer*/, draft::Drafter* /*drafter*/) {}
+    // race: returns the drafter the engine must drive; under tensor parallelism it replays every
+    // engine-side slot-state call on the peer replicas so all ranks draft identically.
+    virtual std::unique_ptr<draft::Drafter> wrap_peer_drafters(
+        std::unique_ptr<draft::Drafter> lead) {
+        return lead;
+    }
     virtual std::size_t finalize_reserve_bytes() const noexcept { return 0; }
     virtual BatchSpec batch_spec() const noexcept { return {}; }
     virtual void init_batch_pool(const PoolConfig& cfg) = 0;

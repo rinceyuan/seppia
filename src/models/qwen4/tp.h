@@ -23,10 +23,13 @@ TpSplit make_tp_split(const ModelConfig& global, int ranks, int rank);
 // identical collectives.
 class TpAgree {
   public:
+    explicit TpAgree(int ranks = 1) noexcept
+        : ranks_(ranks < kernels::comm::k_max_ranks ? ranks : kernels::comm::k_max_ranks) {}
     void publish(std::uint64_t value);
     std::uint64_t follow(int rank);
 
   private:
+    int ranks_ = 1;
     std::mutex mu_;
     std::condition_variable cv_;
     std::array<std::deque<std::uint64_t>, kernels::comm::k_max_ranks> queues_{};

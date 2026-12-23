@@ -6,7 +6,11 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -15,6 +19,113 @@ namespace seppia::models::qwen4 {
 namespace {
 
 constexpr std::int64_t k_comm_max_elems = std::int64_t{1} << 20;
+
+std::uint64_t hash_tokens(std::span<const int32_t> t, std::uint64_t seed = 0) noexcept {
+    std::uint64_t h = 0xcbf29ce484222325ULL ^ seed ^ t.size();
+    for (const int32_t v : t) {
+        h ^= static_cast<std::uint32_t>(v);
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+std::uint64_t round_key(int pos, int rows) noexcept {
+    const std::uint64_t key =
+        (static_cast<std::uint64_t>(pos) << 20) ^ static_cast<std::uint64_t>(rows);
+    return hash_tokens({}, key);
+}
+
+// race: the request's TokenConstraint is one stateful host object; only rank 0 may touch it.
+// LeadConstraint forwards to it and publishes every query result through TpAgree; each peer's
+// FollowConstraint replays those results in the same program order and ignores mutations.
+class LeadConstraint final : public TokenConstraint {
+  public:
+    LeadConstraint(std::shared_ptr<TokenConstraint> inner, TpAgree& agree)
+        : inner_(std::move(inner)), agree_(agree) {}
+
+    bool is_active() const noexcept override { return put(inner_->is_active()); }
+    bool may_activate_mid_round() const noexcept override {
+        return put(inner_->may_activate_mid_round());
+    }
+    bool may_activate_within(int tokens) const noexcept override {
+        return put(inner_->may_activate_within(tokens));
+    }
+    int remaining_before_forced_close() const noexcept override {
+        return put_int(inner_->remaining_before_forced_close());
+    }
+    std::span<const int32_t> pending_forced_tokens() const noexcept override {
+        const std::span<const int32_t> t = inner_->pending_forced_tokens();
+        agree_.publish(t.size());
+        for (const int32_t v : t) agree_.publish(static_cast<std::uint32_t>(v));
+        return t;
+    }
+    bool fill_bitmask(uint32_t* dst_words, int word_count) override {
+        const bool ok = put(inner_->fill_bitmask(dst_words, word_count));
+        if (ok) {
+            for (int i = 0; i < word_count; i += 2) {
+                const std::uint64_t hi = i + 1 < word_count ? dst_words[i + 1] : 0U;
+                agree_.publish((hi << 32) | dst_words[i]);
+            }
+        }
+        return ok;
+    }
+    bool try_accept(int32_t token) override { return put(inner_->try_accept(token)); }
+    void accept(int32_t token) override { inner_->accept(token); }
+    int checkpoint() const override { return put_int(inner_->checkpoint()); }
+    void rollback_to(int mark) override { inner_->rollback_to(mark); }
+    void commit() override { inner_->commit(); }
+
+  private:
+    bool put(bool v) const {
+        agree_.publish(v ? 1U : 0U);
+        return v;
+    }
+    int put_int(int v) const {
+        agree_.publish(static_cast<std::uint32_t>(v));
+        return v;
+    }
+
+    std::shared_ptr<TokenConstraint> inner_;
+    TpAgree& agree_;
+};
+
+class FollowConstraint final : public TokenConstraint {
+  public:
+    FollowConstraint(TpAgree& agree, int rank) : agree_(agree), rank_(rank) {}
+
+    bool is_active() const noexcept override { return get() != 0; }
+    bool may_activate_mid_round() const noexcept override { return get() != 0; }
+    bool may_activate_within(int) const noexcept override { return get() != 0; }
+    int remaining_before_forced_close() const noexcept override { return get_int(); }
+    std::span<const int32_t> pending_forced_tokens() const noexcept override {
+        forced_.resize(static_cast<std::size_t>(get()));
+        for (int32_t& v : forced_) v = static_cast<int32_t>(static_cast<std::uint32_t>(get()));
+        return forced_;
+    }
+    bool fill_bitmask(uint32_t* dst_words, int word_count) override {
+        const bool ok = get() != 0;
+        if (ok) {
+            for (int i = 0; i < word_count; i += 2) {
+                const std::uint64_t w = get();
+                dst_words[i] = static_cast<uint32_t>(w);
+                if (i + 1 < word_count) dst_words[i + 1] = static_cast<uint32_t>(w >> 32);
+            }
+        }
+        return ok;
+    }
+    bool try_accept(int32_t) override { return get() != 0; }
+    void accept(int32_t) override {}
+    int checkpoint() const override { return get_int(); }
+    void rollback_to(int) override {}
+
+  private:
+    std::uint64_t get() const { return agree_.follow(rank_); }
+    int get_int() const { return static_cast<int>(static_cast<std::uint32_t>(get())); }
+
+    TpAgree& agree_;
+    int rank_;
+    mutable std::vector<int32_t> forced_;
+};
 
 std::string join_devices(const std::vector<int>& devices) {
     std::string out;
@@ -88,8 +199,8 @@ void TpRuntime::join_peers(std::exception_ptr lead_error) {
     if (peer_error) std::rethrow_exception(peer_error);
 }
 
-void TpRuntime::publish_nested() {
-    std::vector<NestedOp> batch = std::exchange(pending_nested_, {});
+void TpRuntime::publish_nested(bool go, std::uint64_t tokens_hash) {
+    NestedBatch batch{std::exchange(pending_nested_, {}), go, tokens_hash};
     for (std::size_t r = 1; r < ranks_.size(); ++r) {
         NestedQueue& q = nested_[r];
         {
@@ -100,16 +211,25 @@ void TpRuntime::publish_nested() {
     }
 }
 
-void TpRuntime::drain_nested(int rank) {
+bool TpRuntime::drain_nested(int rank, std::uint64_t tokens_hash) {
     NestedQueue& q = nested_[static_cast<std::size_t>(rank)];
-    std::vector<NestedOp> batch;
+    NestedBatch batch;
     {
         std::unique_lock lk(q.mu);
         q.cv.wait(lk, [&] { return !q.batches.empty(); });
         batch = std::move(q.batches.front());
         q.batches.pop_front();
     }
-    for (NestedOp& op : batch) op(*ranks_[static_cast<std::size_t>(rank)], rank);
+    if (batch.tokens_hash != tokens_hash) {
+        // race: diverged token streams would feed mismatched partial sums into every later
+        // all-reduce; rank 0 is already past this point, so stop the process instead of hanging.
+        std::fprintf(stderr, "[seppia:tp] FATAL rank %d token stream diverged from rank 0\n",
+                     rank);
+        std::fflush(stderr);
+        std::abort();
+    }
+    for (NestedOp& op : batch.ops) op(*ranks_[static_cast<std::size_t>(rank)], rank);
+    return batch.go;
 }
 
 template <class Fn>
@@ -171,7 +291,8 @@ auto TpRuntime::on_all(Fn&& fn) {
     }
 }
 
-TpRuntime::TpRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan) : devices_(cfg.tp_devices) {
+TpRuntime::TpRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
+    : devices_(cfg.tp_devices), agree_(static_cast<int>(cfg.tp_devices.size())) {
     const int n = static_cast<int>(devices_.size());
     SEPPIA_CHECK(n >= 2 && n <= kernels::comm::k_max_ranks,
                  "qwen4 tp: need 2..4 devices, got " + std::to_string(n));
@@ -233,28 +354,33 @@ draft::Drafter* TpRuntime::peer_drafter(int rank, draft::Drafter* lead_drafter) 
     return d;
 }
 
-void TpRuntime::note_logits(const float* lead_logits, int rank, const float* rank_logits) {
-    if (lead_logits == nullptr) return;
-    std::lock_guard lk(logits_mu_);
-    for (auto& a : logits_alias_) {
-        if (a[0] == lead_logits) {
-            a[static_cast<std::size_t>(rank)] = rank_logits;
+void TpRuntime::note_alias(const void* lead_ptr, int rank, const void* rank_ptr) {
+    if (lead_ptr == nullptr) return;
+    std::lock_guard lk(alias_mu_);
+    for (auto& a : buffer_alias_) {
+        if (a[0] == lead_ptr) {
+            a[static_cast<std::size_t>(rank)] = rank_ptr;
             return;
         }
     }
-    std::array<const float*, kernels::comm::k_max_ranks> a{};
-    a[0] = lead_logits;
-    a[static_cast<std::size_t>(rank)] = rank_logits;
-    logits_alias_.push_back(a);
+    std::array<const void*, kernels::comm::k_max_ranks> a{};
+    a[0] = lead_ptr;
+    a[static_cast<std::size_t>(rank)] = rank_ptr;
+    buffer_alias_.push_back(a);
+}
+
+const void* TpRuntime::peer_alias(int rank, const void* lead_ptr) const {
+    if (lead_ptr == nullptr) return nullptr;
+    std::lock_guard lk(alias_mu_);
+    for (const auto& a : buffer_alias_) {
+        if (a[0] == lead_ptr) return a[static_cast<std::size_t>(rank)];
+    }
+    SEPPIA_CHECK(false, "qwen4 tp: no peer buffer for the lead device buffer");
+    return nullptr;
 }
 
 const float* TpRuntime::peer_logits(int rank, const float* lead_logits) const {
-    if (lead_logits == nullptr) return nullptr;
-    for (const auto& a : logits_alias_) {
-        if (a[0] == lead_logits) return a[static_cast<std::size_t>(rank)];
-    }
-    SEPPIA_CHECK(false, "qwen4 tp: no peer logits for the lead logits buffer");
-    return nullptr;
+    return static_cast<const float*>(peer_alias(rank, lead_logits));
 }
 
 void TpRuntime::fence_peers_on_lead() {
@@ -286,7 +412,7 @@ draft::SharedWeights TpRuntime::peer_shared_drafter_weights(int peer) const noex
     return ranks_[static_cast<std::size_t>(peer + 1)]->shared_drafter_weights();
 }
 
-void TpRuntime::bind_drafter(draft::Drafter* drafter) { lead().bind_drafter(drafter); }
+void TpRuntime::bind_drafter(draft::Drafter* drafter) { lead().bind_drafter(unwrap(drafter)); }
 
 void TpRuntime::bind_peer_drafter(int peer, draft::Drafter* drafter) {
     const int r = peer + 1;
@@ -367,9 +493,23 @@ SlotSampleResult TpRuntime::sample_slot_logits(int32_t slot_id, const SlotSampli
 
 BatchResult TpRuntime::step_batch(const BatchRequest& req) {
     fence_peers_on_lead();
-    auto got = on_all([&](Qwen4Runtime& rt, int) { return rt.step_batch(req); });
+    // layout: device drafts live in each rank's own drafter (the TpDrafter replays proposals),
+    // so peers read their local copies instead of the lead's buffers.
+    std::vector<BatchRequest> rank_req(ranks_.size(), req);
+    for (std::size_t r = 1; r < ranks_.size(); ++r) {
+        DeviceDraftSource& dd = rank_req[r].dev_drafts;
+        const int ri = static_cast<int>(r);
+        dd.tokens_dev = static_cast<const int32_t*>(peer_alias(ri, dd.tokens_dev));
+        dd.slot_trees_dev =
+            static_cast<const kernels::TreeSpec*>(peer_alias(ri, dd.slot_trees_dev));
+    }
+    auto got = on_all([&](Qwen4Runtime& rt, int r) {
+        return rt.step_batch(rank_req[static_cast<std::size_t>(r)]);
+    });
     for (std::size_t r = 1; r < got.size(); ++r) {
-        note_logits(got.front()->logits_dev, static_cast<int>(r), got[r]->logits_dev);
+        note_alias(got.front()->logits_dev, static_cast<int>(r), got[r]->logits_dev);
+        note_alias(got.front()->verified_taps_bf16_dev, static_cast<int>(r),
+                    got[r]->verified_taps_bf16_dev);
     }
     return std::move(*got.front());
 }
@@ -381,7 +521,7 @@ void TpRuntime::set_inputs(std::span<const int32_t> tokens, int position) {
 const float* TpRuntime::run_step(int m) {
     const auto got = on_all([&](Qwen4Runtime& rt, int) { return rt.run_step(m); });
     for (std::size_t r = 1; r < got.size(); ++r) {
-        note_logits(*got.front(), static_cast<int>(r), *got[r]);
+        note_alias(*got.front(), static_cast<int>(r), *got[r]);
     }
     return *got.front();
 }
@@ -389,7 +529,7 @@ const float* TpRuntime::run_step(int m) {
 const float* TpRuntime::run_step_eager(int m) {
     const auto got = on_all([&](Qwen4Runtime& rt, int) { return rt.run_step_eager(m); });
     for (std::size_t r = 1; r < got.size(); ++r) {
-        note_logits(*got.front(), static_cast<int>(r), *got[r]);
+        note_alias(*got.front(), static_cast<int>(r), *got[r]);
     }
     return *got.front();
 }
@@ -402,17 +542,17 @@ const float* TpRuntime::decode_logits(int32_t token, int position) {
     const auto got =
         on_all([&](Qwen4Runtime& rt, int) { return rt.decode_logits(token, position); });
     for (std::size_t r = 1; r < got.size(); ++r) {
-        note_logits(*got.front(), static_cast<int>(r), *got[r]);
+        note_alias(*got.front(), static_cast<int>(r), *got[r]);
     }
     return *got.front();
 }
 
 PrefillResult TpRuntime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
     const auto got = on_all([&](Qwen4Runtime& rt, int r) {
-        return rt.prefill(req, r == 0 ? drafter : peer_drafter(r, drafter));
+        return rt.prefill(req, r == 0 ? unwrap(drafter) : peer_drafter(r, drafter));
     });
     for (std::size_t r = 1; r < got.size(); ++r) {
-        note_logits(got.front()->last_logits_dev, static_cast<int>(r), got[r]->last_logits_dev);
+        note_alias(got.front()->last_logits_dev, static_cast<int>(r), got[r]->last_logits_dev);
     }
     return *got.front();
 }
@@ -420,11 +560,11 @@ PrefillResult TpRuntime::prefill(const PrefillRequest& req, draft::Drafter* draf
 std::vector<PrefillResult> TpRuntime::prefill_batch(std::span<const PrefillRequest> reqs,
                                                     draft::Drafter* drafter) {
     auto got = on_all([&](Qwen4Runtime& rt, int r) {
-        return rt.prefill_batch(reqs, r == 0 ? drafter : peer_drafter(r, drafter));
+        return rt.prefill_batch(reqs, r == 0 ? unwrap(drafter) : peer_drafter(r, drafter));
     });
     for (std::size_t r = 1; r < got.size(); ++r) {
         for (std::size_t i = 0; i < got.front()->size(); ++i) {
-            note_logits((*got.front())[i].last_logits_dev, static_cast<int>(r),
+            note_alias((*got.front())[i].last_logits_dev, static_cast<int>(r),
                         (*got[r])[i].last_logits_dev);
         }
     }
@@ -442,7 +582,7 @@ SpecStats TpRuntime::run_spec_decode(const float* first_logits_dev, int start_po
     if (on_tokens) {
         lead_tokens = [&](std::span<const int32_t> t) {
             const bool go = on_tokens(t);
-            publish_nested();
+            publish_nested(go, hash_tokens(t));
             return go;
         };
     }
@@ -452,46 +592,53 @@ SpecStats TpRuntime::run_spec_decode(const float* first_logits_dev, int start_po
         if (hook->before_round) {
             lead_hook.before_round = [&](int pos, int rows) {
                 const bool go = hook->before_round(pos, rows);
-                publish_nested();
+                publish_nested(go, round_key(pos, rows));
                 return go;
             };
         }
         if (hook->after_round) {
             lead_hook.after_round = [&](int pos, std::span<const int32_t> t) {
                 const bool go = hook->after_round(pos, t);
-                publish_nested();
+                publish_nested(go, hash_tokens(t, static_cast<std::uint64_t>(pos) << 20));
                 return go;
             };
         }
     }
+    std::vector<Sampling> rank_sampling(ranks_.size(), sampling);
+    if (sampling.constraint != nullptr) {
+        rank_sampling.front().constraint =
+            std::make_shared<LeadConstraint>(sampling.constraint, agree_);
+        for (std::size_t r = 1; r < ranks_.size(); ++r) {
+            rank_sampling[r].constraint =
+                std::make_shared<FollowConstraint>(agree_, static_cast<int>(r));
+        }
+    }
     const auto got = on_all([&](Qwen4Runtime& rt, int r) {
+        const Sampling& rank_samp = rank_sampling[static_cast<std::size_t>(r)];
         if (r == 0) {
-            return rt.run_spec_decode(first_logits_dev, start_pos, max_new_tokens, sampling,
-                                      stop_ids, drafter, lead_tokens, cancel, prompt_ids,
+            return rt.run_spec_decode(first_logits_dev, start_pos, max_new_tokens, rank_samp,
+                                      stop_ids, *unwrap(&drafter), lead_tokens, cancel, prompt_ids,
                                       hook != nullptr ? &lead_hook : nullptr);
         }
         TokensFn follow_tokens;
         if (on_tokens) {
-            follow_tokens = [this, r](std::span<const int32_t>) {
-                drain_nested(r);
-                return true;
+            follow_tokens = [this, r](std::span<const int32_t> t) {
+                return drain_nested(r, hash_tokens(t));
             };
         }
         SpecRoundHook follow_hook{};
         if (hook != nullptr && hook->before_round) {
-            follow_hook.before_round = [this, r](int, int) {
-                drain_nested(r);
-                return true;
+            follow_hook.before_round = [this, r](int pos, int rows) {
+                return drain_nested(r, round_key(pos, rows));
             };
         }
         if (hook != nullptr && hook->after_round) {
-            follow_hook.after_round = [this, r](int, std::span<const int32_t>) {
-                drain_nested(r);
-                return true;
+            follow_hook.after_round = [this, r](int pos, std::span<const int32_t> t) {
+                return drain_nested(r, hash_tokens(t, static_cast<std::uint64_t>(pos) << 20));
             };
         }
         return rt.run_spec_decode(peer_logits(r, first_logits_dev), start_pos, max_new_tokens,
-                                  sampling, stop_ids, *peer_drafter(r, &drafter), follow_tokens,
+                                  rank_samp, stop_ids, *peer_drafter(r, &drafter), follow_tokens,
                                   CancelToken{}, prompt_ids,
                                   hook != nullptr ? &follow_hook : nullptr);
     });
@@ -501,6 +648,326 @@ SpecStats TpRuntime::run_spec_decode(const float* first_logits_dev, int start_po
 
 void TpRuntime::clear_caches() {
     on_all_nestable([](Qwen4Runtime& rt, int) { rt.clear_caches(); });
+}
+
+void TpRuntime::on_peer_drafters(PeerDrafterOp op) {
+    on_all_nestable([this, op](Qwen4Runtime& rt, int r) {
+        if (r == 0) return;
+        draft::Drafter* d = peer_drafters_[static_cast<std::size_t>(r)];
+        if (d != nullptr) op(*d, rt.stream(), r);
+    });
+}
+
+// race: the engine drives drafter slot state (reset, observe, batch proposals) outside the runtime;
+// every mutating call runs on the lead drafter and is replayed on each peer replica in the same
+// order, so peer drafters see identical state and propose identical drafts. Peers read their own
+// device buffers: lead tap pointers are translated through the runtime alias table.
+class TpDrafter final : public draft::Drafter {
+  public:
+    TpDrafter(TpRuntime& rt, std::unique_ptr<draft::Drafter> lead)
+        : rt_(rt), lead_(std::move(lead)) {}
+
+    draft::Drafter& lead() noexcept { return *lead_; }
+
+    draft::Kind kind() const noexcept override { return lead_->kind(); }
+    std::string_view display_name() const noexcept override { return lead_->display_name(); }
+    bool has_taps() const noexcept override { return lead_->has_taps(); }
+    std::span<const int> requested_tap_layers() const noexcept override {
+        return lead_->requested_tap_layers();
+    }
+    int last_tap_layer() const noexcept override { return lead_->last_tap_layer(); }
+    bool supports_bg_context_proj(int rows) const noexcept override {
+        return lead_->supports_bg_context_proj(rows);
+    }
+    void emit_graph_context_proj(const uint16_t* taps_dev, int rows, Stream bg_stream) override {
+        lead_->emit_graph_context_proj(taps_dev, rows, bg_stream);
+    }
+    void note_context_preprojected(const uint16_t* taps_dev, int rows,
+                                   std::span<const int16_t> row_indices) noexcept override {
+        lead_->note_context_preprojected(taps_dev, rows, row_indices);
+    }
+    bool emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream) override {
+        return lead_->emit_graph_draft_step(io, stream);
+    }
+    int max_tokens() const noexcept override { return lead_->max_tokens(); }
+    int max_verify_nodes() const noexcept override { return lead_->max_verify_nodes(); }
+    uint64_t fingerprint_hash() const noexcept override { return lead_->fingerprint_hash(); }
+    draft::Proposal proposal_buffers() const noexcept override { return lead_->proposal_buffers(); }
+    void set_sampling(int32_t top_k, float top_p) noexcept override {
+        lead_->set_sampling(top_k, top_p);
+    }
+    bool supports_tree_mode() const noexcept override { return lead_->supports_tree_mode(); }
+    void set_tree_config(const draft::TreeConfig& cfg) noexcept override {
+        lead_->set_tree_config(cfg);
+    }
+    void set_max_verify_nodes(int max_nodes) noexcept override {
+        lead_->set_max_verify_nodes(max_nodes);
+    }
+    void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override {
+        lead_->set_suffix_hint(match_len, tokens);
+    }
+    bool supports_device_overlap() const noexcept override {
+        return lead_->supports_device_overlap();
+    }
+    const void* native_tree_proposal_dev() const noexcept override {
+        return lead_->native_tree_proposal_dev();
+    }
+    bool native_tree_enabled_at(int pos) const noexcept override {
+        return lead_->native_tree_enabled_at(pos);
+    }
+    bool has_round_binding(const draft::RoundBinding& in) const noexcept override {
+        return lead_->has_round_binding(in);
+    }
+    void bind_round(const draft::RoundBinding& in, Stream stream) override {
+        lead_->bind_round(in, stream);
+    }
+    draft::Proposal advance_device(int round_start_pos, Stream stream) override {
+        return lead_->advance_device(round_start_pos, stream);
+    }
+    void finish_overlapped(std::span<const int32_t> tokens, int committed_rows,
+                           Stream stream) override {
+        lead_->finish_overlapped(tokens, committed_rows, stream);
+    }
+    void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_bf16_dev,
+                     int start_token_pos, Stream stream) override {
+        lead_->note_prompt(tokens, taps_bf16_dev, start_token_pos, stream);
+    }
+    draft::Proposal propose(int32_t anchor_token, int token_pos, float temperature, uint64_t seed,
+                            Stream stream) override {
+        return lead_->propose(anchor_token, token_pos, temperature, seed, stream);
+    }
+    draft::Proposal advance(std::span<const int32_t> verified_tokens,
+                            const int32_t* verified_tokens_dev,
+                            const uint16_t* verified_taps_bf16_dev, int first_verified_pos,
+                            float temperature, uint64_t seed, Stream stream) override {
+        return lead_->advance(verified_tokens, verified_tokens_dev, verified_taps_bf16_dev,
+                              first_verified_pos, temperature, seed, stream);
+    }
+    void finish_round(std::span<const int32_t> accepted_tokens, const int32_t* accepted_tokens_dev,
+                      const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
+                      Stream stream) override {
+        lead_->finish_round(accepted_tokens, accepted_tokens_dev, verified_taps_bf16_dev,
+                            first_accepted_pos, stream);
+    }
+    int wide_draft_tokens(std::span<int32_t> out, float temperature) const noexcept override {
+        return lead_->wide_draft_tokens(out, temperature);
+    }
+    void on_wide_round(int a, int b) noexcept override { lead_->on_wide_round(a, b); }
+    int cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_offset,
+                             float temperature, uint64_t seed, std::span<int32_t> out_tokens,
+                             std::span<float> out_confs, Stream stream) override {
+        return lead_->cascade_draft_tokens(anchor_token, base_pos, rope_offset, temperature, seed,
+                                           out_tokens, out_confs, stream);
+    }
+    draft::SlotCaps slot_caps() const noexcept override { return lead_->slot_caps(); }
+    int extend_slot_suffix(int32_t slot_id, std::span<const int32_t> neural_draft,
+                           std::span<int32_t> out_extra,
+                           std::span<float> out_confs) const noexcept override {
+        return lead_->extend_slot_suffix(slot_id, neural_draft, out_extra, out_confs);
+    }
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override {
+        return lead_->checkpoint_read_spans();
+    }
+    std::vector<DeviceSpan> checkpoint_write_spans() override {
+        return lead_->checkpoint_write_spans();
+    }
+    std::span<const int32_t> context_tokens() const noexcept override {
+        return lead_->context_tokens();
+    }
+    bool can_adopt_checkpoint(std::span<const int32_t> ctx_tokens) const noexcept override {
+        return lead_->can_adopt_checkpoint(ctx_tokens);
+    }
+    std::size_t workspace_bytes() const noexcept override { return lead_->workspace_bytes(); }
+
+    void reset(Stream stream) override {
+        lead_->reset(stream);
+        rt_.on_peer_drafters([](draft::Drafter& d, Stream s, int) { d.reset(s); });
+    }
+    void init_slots(int neural_slots, int suffix_slots, Stream stream) override {
+        lead_->init_slots(neural_slots, suffix_slots, stream);
+        rt_.on_peer_drafters([neural_slots, suffix_slots](draft::Drafter& d, Stream s, int) {
+            d.init_slots(neural_slots, suffix_slots, s);
+        });
+    }
+    void warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
+                    std::size_t vram_floor_bytes) override {
+        lead_->warm_slots(slot_counts, verify_row_cap, stream, vram_floor_bytes);
+        rt_.on_peer_drafters([counts = std::vector<int>(slot_counts.begin(), slot_counts.end()),
+                              verify_row_cap, vram_floor_bytes](draft::Drafter& d, Stream s, int) {
+            d.warm_slots(counts, verify_row_cap, s, vram_floor_bytes);
+        });
+    }
+    void reset_slot(int32_t slot_id, Stream stream) override {
+        lead_->reset_slot(slot_id, stream);
+        rt_.on_peer_drafters(
+            [slot_id](draft::Drafter& d, Stream s, int) { d.reset_slot(slot_id, s); });
+    }
+    void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override {
+        lead_->retain_slot_prefix(slot_id, prefix_tokens, stream);
+        rt_.on_peer_drafters([slot_id, prefix_tokens](draft::Drafter& d, Stream s, int) {
+            d.retain_slot_prefix(slot_id, prefix_tokens, s);
+        });
+    }
+    void observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens,
+                      const uint16_t* taps_bf16_dev, Stream stream) override {
+        lead_->observe_slot(slot_id, start_pos, tokens, taps_bf16_dev, stream);
+        rt_.on_peer_drafters([this, slot_id, start_pos,
+                              toks = std::vector<int32_t>(tokens.begin(), tokens.end()),
+                              taps_bf16_dev](draft::Drafter& d, Stream s, int r) {
+            d.observe_slot(slot_id, start_pos, toks, peer_taps(r, taps_bf16_dev), s);
+        });
+    }
+    void observe_slots(std::span<const draft::ObserveSlot> slots,
+                       std::span<const int32_t> accepted_token_ids, const uint16_t* taps_bf16_dev,
+                       int tap_row_stride_elems, Stream stream) override {
+        lead_->observe_slots(slots, accepted_token_ids, taps_bf16_dev, tap_row_stride_elems,
+                             stream);
+        rt_.on_peer_drafters(
+            [this, sl = std::vector<draft::ObserveSlot>(slots.begin(), slots.end()),
+             ids = std::vector<int32_t>(accepted_token_ids.begin(), accepted_token_ids.end()),
+             taps_bf16_dev, tap_row_stride_elems](draft::Drafter& d, Stream s, int r) {
+                d.observe_slots(sl, ids, peer_taps(r, taps_bf16_dev), tap_row_stride_elems, s);
+            });
+    }
+    draft::BatchProposeHandle propose_slots_begin(draft::Source source,
+                                                  std::span<const draft::ProposeSlot> slots,
+                                                  int verify_row_cap, Stream stream) override {
+        const draft::BatchProposeHandle h =
+            lead_->propose_slots_begin(source, slots, verify_row_cap, stream);
+        auto peers = std::make_shared<PeerHandles>();
+        remember(h, peers);
+        rt_.on_peer_drafters(
+            [this, source, sl = std::vector<draft::ProposeSlot>(slots.begin(), slots.end()),
+             verify_row_cap, peers, h](draft::Drafter& d, Stream s, int r) {
+                const draft::BatchProposeHandle ph =
+                    d.propose_slots_begin(source, sl, verify_row_cap, s);
+                (*peers)[static_cast<std::size_t>(r)] = ph;
+                rt_.note_alias(h.draft_tokens_dev, r, ph.draft_tokens_dev);
+                rt_.note_alias(h.slot_trees_dev, r, ph.slot_trees_dev);
+            });
+        return h;
+    }
+    void propose_slots_end(const draft::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
+                           std::span<float> out_confs, std::span<int32_t> out_counts,
+                           int slot_stride_tokens, Stream stream) override {
+        lead_->propose_slots_end(handle, out_tokens, out_confs, out_counts, slot_stride_tokens,
+                                 stream);
+        const auto peers = take(handle);
+        if (!peers) return;
+        rt_.on_peer_drafters([peers, nt = out_tokens.size(), nc = out_confs.size(),
+                              nn = out_counts.size(),
+                              slot_stride_tokens](draft::Drafter& d, Stream s, int r) {
+            std::vector<int32_t> toks(nt);
+            std::vector<float> confs(nc);
+            std::vector<int32_t> counts(nn);
+            d.propose_slots_end((*peers)[static_cast<std::size_t>(r)], toks, confs, counts,
+                                slot_stride_tokens, s);
+        });
+    }
+    void consume_pending_device_draft(const draft::BatchProposeHandle& handle,
+                                      Stream stream) override {
+        lead_->consume_pending_device_draft(handle, stream);
+        const auto peers = take(handle);
+        if (!peers) return;
+        rt_.on_peer_drafters([peers](draft::Drafter& d, Stream s, int r) {
+            d.consume_pending_device_draft((*peers)[static_cast<std::size_t>(r)], s);
+        });
+    }
+    void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,
+                       std::span<int32_t> out_tokens, std::span<float> out_confs,
+                       std::span<int32_t> out_counts, int slot_stride_tokens,
+                       Stream stream) override {
+        lead_->propose_slots(source, slots, out_tokens, out_confs, out_counts, slot_stride_tokens,
+                             stream);
+        rt_.on_peer_drafters(
+            [source, sl = std::vector<draft::ProposeSlot>(slots.begin(), slots.end()),
+             nt = out_tokens.size(), nc = out_confs.size(), nn = out_counts.size(),
+             slot_stride_tokens](draft::Drafter& d, Stream s, int) {
+                std::vector<int32_t> toks(nt);
+                std::vector<float> confs(nc);
+                std::vector<int32_t> counts(nn);
+                d.propose_slots(source, sl, toks, confs, counts, slot_stride_tokens, s);
+            });
+    }
+    void save_checkpoint(Stream stream) override {
+        lead_->save_checkpoint(stream);
+        rt_.on_peer_drafters([](draft::Drafter& d, Stream s, int) { d.save_checkpoint(s); });
+    }
+    void restore_checkpoint(Stream stream) override {
+        lead_->restore_checkpoint(stream);
+        rt_.on_peer_drafters([](draft::Drafter& d, Stream s, int) { d.restore_checkpoint(s); });
+    }
+    bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override {
+        const bool ok = lead_->adopt_checkpoint(ctx_tokens, stream);
+        if (ok) {
+            rt_.on_peer_drafters([ctx = std::vector<int32_t>(ctx_tokens.begin(), ctx_tokens.end())](
+                                     draft::Drafter& d, Stream s, int) {
+                SEPPIA_CHECK(d.adopt_checkpoint(ctx, s),
+                             "qwen4 tp: peer drafter checkpoint diverged");
+            });
+        }
+        return ok;
+    }
+    bool sleep_to_ram(std::size_t ram_floor_bytes) override {
+        const bool ok = lead_->sleep_to_ram(ram_floor_bytes);
+        if (ok) {
+            rt_.on_peer_drafters([ram_floor_bytes](draft::Drafter& d, Stream, int) {
+                (void)d.sleep_to_ram(ram_floor_bytes);
+            });
+        }
+        return ok;
+    }
+    bool wake_from_ram() override {
+        const bool ok = lead_->wake_from_ram();
+        rt_.on_peer_drafters([](draft::Drafter& d, Stream, int) { (void)d.wake_from_ram(); });
+        return ok;
+    }
+    void clear_caches() override {
+        lead_->clear_caches();
+        rt_.on_peer_drafters([](draft::Drafter& d, Stream, int) { d.clear_caches(); });
+    }
+
+  private:
+    using PeerHandles = std::array<draft::BatchProposeHandle, kernels::comm::k_max_ranks>;
+
+    const uint16_t* peer_taps(int rank, const uint16_t* lead_taps) const {
+        return static_cast<const uint16_t*>(rt_.peer_alias(rank, lead_taps));
+    }
+    static bool same(const draft::BatchProposeHandle& a, const draft::BatchProposeHandle& b) {
+        return a.draft_tokens_dev == b.draft_tokens_dev && a.slot_trees_dev == b.slot_trees_dev &&
+               a.slot_count == b.slot_count && a.max_draft_tokens == b.max_draft_tokens &&
+               a.pending == b.pending && a.has_slot_trees == b.has_slot_trees &&
+               a.tree_nodes == b.tree_nodes && a.draft_stride_tokens == b.draft_stride_tokens &&
+               a.request_to_batch_idx == b.request_to_batch_idx;
+    }
+    void remember(const draft::BatchProposeHandle& h, std::shared_ptr<PeerHandles> peers) {
+        std::erase_if(handles_, [&](const auto& e) { return same(e.first, h); });
+        if (handles_.size() >= 8) handles_.erase(handles_.begin());
+        handles_.emplace_back(h, std::move(peers));
+    }
+    std::shared_ptr<PeerHandles> take(const draft::BatchProposeHandle& h) {
+        for (auto it = handles_.begin(); it != handles_.end(); ++it) {
+            if (same(it->first, h)) {
+                auto peers = std::move(it->second);
+                handles_.erase(it);
+                return peers;
+            }
+        }
+        return nullptr;
+    }
+
+    TpRuntime& rt_;
+    std::unique_ptr<draft::Drafter> lead_;
+    std::vector<std::pair<draft::BatchProposeHandle, std::shared_ptr<PeerHandles>>> handles_;
+};
+
+std::unique_ptr<draft::Drafter> TpRuntime::wrap_peer_drafters(
+    std::unique_ptr<draft::Drafter> lead) {
+    if (lead == nullptr) return lead;
+    auto tee = std::make_unique<TpDrafter>(*this, std::move(lead));
+    lead_drafter_ = &tee->lead();
+    tee_ = tee.get();
+    return tee;
 }
 
 }  // namespace seppia::models::qwen4

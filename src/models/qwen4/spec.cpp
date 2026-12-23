@@ -513,8 +513,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 pos = round_pos + emit_force;
                 const bool hit_len = stats.generated_tokens >= max_new_tokens;
                 const bool hit_ctx = pos >= state_->max_ctx;
+                const bool pre_cancel = tp_agree_flag(cancel.is_requested());
                 const bool hit_cancel = tp_agree_flag(
-                    cancel.is_requested() || (on_tokens && !fspan.empty() && !on_tokens(fspan)));
+                    pre_cancel || (on_tokens && !fspan.empty() && !on_tokens(fspan)));
                 stats.finish = finish_reason_of(hit_cancel, force_hit_stop, hit_len, hit_ctx);
                 break;
             }

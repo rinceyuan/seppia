@@ -330,6 +330,7 @@ class LiveEngine final : public Engine {
                     resolved.options.model_path, &peer_weights, draft_ctx, runtime_->peer_stream(p)));
                 runtime_->bind_peer_drafter(p, peer_drafters_.back().get());
             }
+            drafter_ = runtime_->wrap_peer_drafters(std::move(drafter_));
         }
 
         log::progress("load", "done=0 total=0 label=warmup");

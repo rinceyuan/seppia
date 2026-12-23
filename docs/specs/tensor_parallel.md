@@ -4,6 +4,17 @@ Status: on `feat/tp2-nvlink`, Waves A-C landed: `seppia serve MODEL.gguf --devic
 runs Qwen4 TP2. Without a drafter, 2x RTX A6000 NV4 decode 202 tok/s vs 172 tok/s on one card,
 with every fused out-proj/MoE write path still disabled under TP. Fusions (D) are next.
 
+Heretic Q4_K_M, hybrid drafter, ctx 1M, seal4 KV, decode tok/s (one card -> TP2):
+
+| workload | 1 GPU | TP2 | | workload | 1 GPU | TP2 |
+|---|---|---|---|---|---|---|
+| code | 365 | 415 | | short bs1 | 403 | 440 |
+| refactor | 312 | 401 | | short bs4 (agg) | 427 | 426 |
+| math-think | 494 | 602 | | short bs8 (agg) | 529 | 603 |
+| zh-knowledge | 283 | 327 | | 100k T0 | 299 | 345 |
+| zh-creative | 146 | 171 | | 300k T0 | 291 | 325 |
+| en-prose | 187 | 211 | | 460k T0 | 275 | 324 |
+
 ## Runtime (Wave C)
 
 - `TpRuntime` (models/qwen4/tp_runtime) is the `ModelRuntime` the engine sees. It owns one
@@ -19,6 +30,21 @@ with every fused out-proj/MoE write path still disabled under TP. Fusions (D) ar
 - Host determinism: `TpAgree` carries rank 0's host decisions (cancel, `on_tokens` and hook
   results, sampler seed, draft-cost timings) to peers in program order, so ranks issue the same
   collectives. Peers get their own drafter replica (`ModelRuntime::bind_peer_drafter`).
+- Drafter lockstep: the engine drives drafter slot state (`reset_slot`, `retain_slot_prefix`,
+  `observe_slot(s)`, batch proposals, checkpoints) outside the runtime, so it drives a
+  `TpDrafter` tee (`ModelRuntime::wrap_peer_drafters`) that replays each such call on every peer
+  replica; the runtime unwraps it back to the lead drafter. Calls made inside a rank 0 callback
+  (`on_tokens`, round hooks) are queued and replayed at the same callback point, together with
+  the callback's return value (peers short-circuit identically) and a hash of the tokens it saw.
+  A hash mismatch means the ranks' token streams diverged; the process aborts rather than feed
+  mismatched partial sums into later collectives.
+- Batch speculative verify: peers never read the lead's draft buffers over P2P (doing so faulted
+  with an illegal address on A6000 NV4). The tee registers each peer's
+  `BatchProposeHandle` buffers as aliases of the lead's, and `step_batch` hands every rank a
+  `BatchRequest` whose `dev_drafts` point at its own drafter.
+- Token constraints (grammar, thinking budget) are one stateful host object per request; only
+  rank 0 touches it. Peers get a follower that replays rank 0's query results (including
+  bitmasks) from `TpAgree` and ignores mutations.
 - Ranks must be on different GPUs: on one GPU a spinning collective can starve the peer's
   persistent kernels.
 

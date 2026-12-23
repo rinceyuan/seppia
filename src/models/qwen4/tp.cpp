@@ -19,13 +19,13 @@ TpSplit make_tp_split(const ModelConfig& global, int ranks, int rank) {
 void TpAgree::publish(std::uint64_t value) {
     {
         std::lock_guard lk(mu_);
-        for (std::size_t r = 1; r < queues_.size(); ++r) queues_[r].push_back(value);
+        for (int r = 1; r < ranks_; ++r) queues_[static_cast<std::size_t>(r)].push_back(value);
     }
     cv_.notify_all();
 }
 
 std::uint64_t TpAgree::follow(int rank) {
-    SEPPIA_CHECK(rank > 0 && rank < static_cast<int>(queues_.size()), "TpAgree: bad follower");
+    SEPPIA_CHECK(rank > 0 && rank < ranks_, "TpAgree: bad follower");
     std::unique_lock lk(mu_);
     auto& q = queues_[static_cast<std::size_t>(rank)];
     cv_.wait(lk, [&] { return !q.empty(); });

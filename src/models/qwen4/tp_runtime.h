@@ -81,6 +81,8 @@ class TpRuntime final : public ModelRuntime {
     Stream peer_stream(int peer) const noexcept override;
     draft::SharedWeights peer_shared_drafter_weights(int peer) const noexcept override;
     void bind_peer_drafter(int peer, draft::Drafter* drafter) override;
+    std::unique_ptr<draft::Drafter> wrap_peer_drafters(
+        std::unique_ptr<draft::Drafter> lead) override;
     std::size_t finalize_reserve_bytes() const noexcept override {
         return lead().finalize_reserve_bytes();
     }
@@ -137,10 +139,20 @@ class TpRuntime final : public ModelRuntime {
     KvMemoryStats kv_memory_stats() const noexcept override { return lead().kv_memory_stats(); }
 
   private:
+    friend class TpDrafter;
+    using PeerDrafterOp = std::function<void(draft::Drafter&, Stream, int rank)>;
+
     Qwen4Runtime& lead() const noexcept { return *ranks_.front(); }
+    draft::Drafter* unwrap(draft::Drafter* d) const noexcept {
+        return d != nullptr && d == tee_ ? lead_drafter_ : d;
+    }
     draft::Drafter* peer_drafter(int rank, draft::Drafter* lead_drafter) const;
+    // race: runs op on every peer drafter on its worker thread, or replays it at the current rank 0
+    // callback point when called from inside one.
+    void on_peer_drafters(PeerDrafterOp op);
     const float* peer_logits(int rank, const float* lead_logits) const;
-    void note_logits(const float* lead_logits, int rank, const float* rank_logits);
+    const void* peer_alias(int rank, const void* lead_ptr) const;
+    void note_alias(const void* lead_ptr, int rank, const void* rank_ptr);
     void fence_peers_on_lead();
     // race: runs fn(runtime, rank) on every rank concurrently; returns every rank's result.
     template <class Fn>
@@ -150,22 +162,32 @@ class TpRuntime final : public ModelRuntime {
     template <class Fn>
     auto on_all_nestable(Fn fn);
     void join_peers(std::exception_ptr lead_error);
-    void publish_nested();
-    void drain_nested(int rank);
+    // race: a rank 0 callback publishes its nested calls with its return value and the hash of
+    // the tokens it saw; the peer replica replays the calls, checks the hash and returns the same
+    // value, so short-circuited callback chains stay in lockstep.
+    void publish_nested(bool go, std::uint64_t tokens_hash);
+    bool drain_nested(int rank, std::uint64_t tokens_hash);
 
     using NestedOp = std::function<void(Qwen4Runtime&, int)>;
+    struct NestedBatch {
+        std::vector<NestedOp> ops;
+        bool go = true;
+        std::uint64_t tokens_hash = 0;
+    };
     struct NestedQueue {
         std::mutex mu;
         std::condition_variable cv;
-        std::deque<std::vector<NestedOp>> batches;
+        std::deque<NestedBatch> batches;
     };
 
     std::vector<int> devices_;
     std::vector<std::unique_ptr<Qwen4Runtime>> ranks_;
     std::vector<std::unique_ptr<TpWorker>> workers_;
     std::vector<draft::Drafter*> peer_drafters_;
-    std::mutex logits_mu_;
-    std::vector<std::array<const float*, kernels::comm::k_max_ranks>> logits_alias_;
+    draft::Drafter* tee_ = nullptr;
+    draft::Drafter* lead_drafter_ = nullptr;
+    mutable std::mutex alias_mu_;
+    std::vector<std::array<const void*, kernels::comm::k_max_ranks>> buffer_alias_;
     std::vector<cuda::Event> lead_ready_;
     int lead_depth_ = 0;
     std::vector<NestedOp> pending_nested_;
