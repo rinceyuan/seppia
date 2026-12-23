@@ -145,7 +145,20 @@ class TpRuntime final : public ModelRuntime {
     // race: runs fn(runtime, rank) on every rank concurrently; returns every rank's result.
     template <class Fn>
     auto on_all(Fn&& fn);
+    // race: like on_all, but fn captures by value; a call made from inside a rank 0 callback (e.g.
+    // on_tokens) runs on rank 0 now and is replayed on peers at the same callback point.
+    template <class Fn>
+    auto on_all_nestable(Fn fn);
     void join_peers(std::exception_ptr lead_error);
+    void publish_nested();
+    void drain_nested(int rank);
+
+    using NestedOp = std::function<void(Qwen4Runtime&, int)>;
+    struct NestedQueue {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::vector<NestedOp>> batches;
+    };
 
     std::vector<int> devices_;
     std::vector<std::unique_ptr<Qwen4Runtime>> ranks_;
@@ -154,6 +167,9 @@ class TpRuntime final : public ModelRuntime {
     std::mutex logits_mu_;
     std::vector<std::array<const float*, kernels::comm::k_max_ranks>> logits_alias_;
     std::vector<cuda::Event> lead_ready_;
+    int lead_depth_ = 0;
+    std::vector<NestedOp> pending_nested_;
+    std::array<NestedQueue, kernels::comm::k_max_ranks> nested_;
     gpu::PeerGroup group_;
     TpAgree agree_;
 };
