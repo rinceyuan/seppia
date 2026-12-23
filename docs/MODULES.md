@@ -45,7 +45,7 @@ seppia (single CLI binary: src/cli)
               ├── seppia_models_common
               ├── seppia_lora (src/lora/fold.cu)            [explicit target: GPU LoRA/DoRA/Kron/LoHa fold]
               ├── seppia_nn (src/nn)                        [explicit target: ctx, tensor, norm, linear, mlp, embedding, attn, moe, head]
-              └── seppia_kernels_{attn,blas,control,dense,gdn,head,moe,norm,rope}
+              └── seppia_kernels_{attn,blas,comm,control,dense,gdn,head,moe,norm,rope}
                     ├── seppia_kernels_common               [STATIC: src/kernels/common/l2.cu + .cuh headers]
                     └── seppia_core_cuda                    [CUDA .cpp: arena, graph, heap, memory, uploader]
                           └── seppia_core_host              [CUDA-free leaf: zero include/seppia/ deps]
@@ -115,6 +115,7 @@ seppia (single CLI binary: src/cli)
 | `src/weights/{policy.cpp,repack_moe.{h,cpp}}` | `seppia_weights` [CPU] | `seppia::weights` | `parse_overrides()`, `resolve()`, `summarize()`, `hash()`, plus host in-place/batched `16x256` `s8tc` MoE super-tile repacking (`repack_moe_s8tc_host_*`) |
 | `src/gpu/profile.cpp` | `seppia_gpu_host` [CPU] | `seppia::gpu` | Pure CPU `is_supported()`, `pick()`, `describe()`, `fit_ctx()` |
 | `src/gpu/{device.cpp,cluster_probe.cu}` | `seppia_gpu_cuda` [CUDA] | `seppia::gpu` | `gpu::read()` querying all `Facts` once at startup (exact `cc == 120` `SEPPIA_HAS_SM120A`, cluster size `>= 2`, CUDA 12.8 `SWITCH`) |
+| `src/gpu/peer_group.{h,cpp}` | `seppia_gpu_cuda` [CUDA] | `seppia::gpu` | `PeerGroup` RAII tensor-parallel group: peer access for every ordered pair, per-rank comm receive words and counters, `comm::RankView` per rank; `probe_peer_links()` |
 | `src/tier/{budget.h,prefix.h,slab.{h,cpp},disk.{h,cpp}}` | `seppia_tier_host` [CPU] | `seppia::tier` | Auto host-RAM budget calculator (`budget.h`), `Slab` first-fit gap allocator, LRU eviction, prefix matching, and NVMe disk KV parking tier |
 | `src/tier/{host_ram.cpp,make.cpp}` | `seppia_tier_cuda` [CUDA `.cpp`] | `seppia::tier` | `HostRam` (2 MiB hugepage pinned slab + per-entry `cuda::Event` fence + optional `spill_tier`) & `tier::make()` |
 | `src/lora/{lora.h,stack_types.h,keys.cpp,stack.cpp,stack_parse.cpp}` | `seppia_lora_host` [CPU] | `seppia::lora` | Model-agnostic LoRA/DoRA/Kronecker/LoHa adapter key parsing & multi-adapter stacking |
@@ -136,6 +137,7 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 | `head/{head.h,head_device.cuh,pruned_unembed.h,topk_lm_head.h,select.cu,radix.cu,bitmask.cu,penalties.cu,pruned_unembed.cu,topk_lm_head.cu}` | `seppia_kernels_head` | `seppia::kernels::head` | Vectorized `argmax`, exact Tensor Core pruned unembed across all 21 `(DenseFormat, DenseLayout)` pairs (`13` `row_major` + `8` `s8tc_16x32`), fused Q6_K/dense top-k LM head (`q6k_lm_head_topk`, `topk_candidates`, `topk_merge`), GPU grammar bitmask, penalties, top-k/top-p radix sampling, Gumbel-max |
 | `norm/{norm.h,norm.cu}` | `seppia_kernels_norm` | `seppia::kernels::norm` | RMSNorm, LayerNorm, GELU, SiLU, SwiGLU, residual/bias ops |
 | `rope/{rope.h,rope.cu}` | `seppia_kernels_rope` | `seppia::kernels::rope` | Zero-spill NeoX + YaRN rotary embeddings with Cody-Waite `2*pi` reduction |
+| `comm/{all_reduce.h,all_reduce.cu}` | `seppia_kernels_comm` | `seppia::kernels::comm` | Graph-capturable low-latency peer all-reduce (8-byte LL words, fixed rank-order fp32 sum, bit-identical on every rank) for tensor parallel decode |
 
 ### `src/nn/` & `src/models/` — Reusable Primitives & Multi-Model Runtimes (Explicit Targets, Zero `GLOB`)
 | Folder & Files | Library | Namespace | One-Line Job |

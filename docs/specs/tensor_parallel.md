@@ -1,0 +1,65 @@
+# Tensor parallel decode over peer-linked GPUs (TP2)
+
+Status: Wave A (comm layer) landed on `feat/tp2-nvlink`; Waves B-D are planned.
+
+## Goal
+
+Run one Qwen4 model on two peer-linked GPUs (NVLink or P2P PCIe) in one process, so each
+decode round reads half of the weight bytes per GPU. Target on 2x RTX A6000 (NV4 NVLink):
+1.25-1.35x single-stream decode and 1.7-1.9x prefill over one GPU, with per-GPU weights
+and KV halved. The design follows the multi-GPU layout of QEngine (bpx03/QEngine, MIT):
+expert parallel routed experts, head parallel GDN/QSA, replicated hyper-connections, and a
+low-latency all-reduce that lives inside CUDA graphs. No QEngine source is copied.
+
+## Sharding (Qwen4-35B-A3B)
+
+| Tensor group | Split | Notes |
+| --- | --- | --- |
+| Routed experts (256) | Expert parallel: rank r owns experts `e % ranks == r` | Router runs on every rank; non-owned slots contribute zero |
+| Shared expert | Column split of gate/up, row split of down | Partial sum joins the MoE partial |
+| GDN (30 layers) | Head split of q/k/v/z/b/a projections, conv1d channels and recurrent state | Out-proj row split -> partial |
+| Full attention (10 layers) | KV-head split (2 kv heads -> 1 per rank), q heads follow | SealKV pages are per-rank and halve |
+| QSA indexer | Replicated | Small, avoids a top-k exchange |
+| Hyper-connections, norms, router | Replicated | Every rank holds the full `hc_state` |
+| PLE table and conv | Replicated (host table is shared) | |
+| lm_head | Vocab split; local top-64 + all-gather merge | Spec verify keeps its candidate list |
+| Embedding | Replicated | |
+
+Every layer emits two partials (mixer out-proj and MoE+shared) that are summed with one
+all-reduce each before `hc_post_combine`. 40 layers -> 80 all-reduces per forward.
+
+## Communication layer (Wave A)
+
+`kernels/comm/all_reduce.{h,cu}` and `gpu/peer_group.{h,cpp}`.
+
+- `gpu::PeerGroup` owns the group: it enables peer access for every ordered pair, allocates each
+  rank's receive buffer `[slots][ranks][slot_words]` and two device counters (`seq`, `arrive`),
+  and hands out one POD `kernels::comm::RankView` per rank with peer pointers.
+- `kernels::comm::all_reduce` is one kernel per rank, no host sync, graph capturable.
+  Each 8-byte LL word carries three bf16 values and a 16-bit tag, so a single aligned store
+  publishes data and readiness together (8-byte stores are not torn over NVLink or PCIe).
+  Senders push their words into every peer's receive slot; receivers poll their own memory,
+  sum the ranks in fixed order 0..n-1 in fp32 and clear the word after reading.
+- The tag is `seq | 0x8000` with `seq` the rank's collective counter, advanced by the last
+  block of each collective. A slot is reused every 4 collectives; a rank can run at most one
+  collective ahead of its peers, so 4 slots never overwrite unread data.
+- Fixed-order summation makes every rank's result bit-identical, which keeps replicated
+  state (`hc_state`, router decisions, sampling) in lockstep without a broadcast.
+- Inputs may be bf16 or fp32 (rounded to bf16 before the exchange); outputs are bf16 and/or
+  fp32. Sizes above one slot are split into consecutive collectives by the host wrapper.
+- A spin that exceeds `timeout_ns` traps instead of hanging, which surfaces a rank mismatch.
+
+Gate: L0 test `kernels_comm_all_reduce` checks exact sums, rank bit-identity, chunking,
+mixed sizes back to back and graph replay; it prints in-graph latency for 1/4/16 rows of
+2048 values.
+
+## Waves
+
+- A. Comm layer (this change).
+- B. Shard planner (pure host, CPU-tested), per-rank `ModelConfig`, sharded GGUF load,
+  per-rank memory plan and qcache key, `--tp N --devices a,b` options.
+- C. Runtime: per-rank state and graphs, all-reduce at the two insertion points of
+  `run_layer`, fused paths that write `hc_state` directly disabled under TP, vocab-parallel
+  head, paired graph launch, `seppia validate` parity with TP1.
+- D. Fusions: all-reduce fused into `hc_post_combine` and the next norm, TP drafter, lm_head
+  top-k rewrite, idle-gap reduction.

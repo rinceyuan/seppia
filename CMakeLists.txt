@@ -628,6 +628,11 @@ if(SEPPIA_ENABLE_CUDA)
   )
   target_link_libraries(seppia_kernels_gdn PUBLIC seppia_kernels_common seppia_core_cuda)
 
+  seppia_static_library(seppia_kernels_comm
+    src/kernels/comm/all_reduce.cu
+  )
+  target_link_libraries(seppia_kernels_comm PUBLIC seppia_core_cuda)
+
   seppia_static_library(seppia_lora
     src/lora/fold.cu
   )
@@ -667,9 +672,10 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_static_library(seppia_gpu_cuda
     src/gpu/cluster_probe.cu
     src/gpu/device.cpp
+    src/gpu/peer_group.cpp
     src/gpu/vram.cpp
   )
-  seppia_link(seppia_gpu_cuda PUBLIC seppia_gpu_host seppia_core_cuda)
+  seppia_link(seppia_gpu_cuda PUBLIC seppia_gpu_host seppia_core_cuda seppia_kernels_comm)
   seppia_link(seppia_gpu_cuda PRIVATE seppia_kernels_common)
 
   seppia_static_library(seppia_models_common
@@ -1258,6 +1264,7 @@ if(SEPPIA_BUILD_TESTS)
     endif()
     seppia_add_test(l0 kernels_moe_lora tests/l0/kernels_moe_lora.cpp seppia_nn seppia_kernels_moe seppia_gpu_cuda)
     seppia_add_test(l0 kernels_moe_cache tests/l0/kernels_moe_cache.cpp seppia_kernels_moe seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_comm_all_reduce tests/l0/kernels_comm_all_reduce.cpp seppia_kernels_comm seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_decode tests/l0/kernels_attn_decode.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_lb tests/l0/kernels_attn_lb.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_seal tests/l0/kernels_attn_seal.cpp seppia_kernels_attn seppia_gpu_cuda)
