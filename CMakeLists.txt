@@ -308,6 +308,7 @@ seppia_static_library(seppia_model_qwen4_host
   src/models/qwen4/ple.cpp
   src/models/qwen4/probe.cpp
   src/models/qwen4/prompt.cpp
+  src/models/qwen4/tp_plan.cpp
 )
 target_link_libraries(seppia_model_qwen4_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text)
 target_link_libraries(seppia_model_qwen4_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
@@ -1020,6 +1021,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu models_qwen35 tests/cpu/models/qwen35.cpp seppia_model_qwen35_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host)
   seppia_add_test(cpu models_qwen4 tests/cpu/models/qwen4.cpp seppia_model_qwen4_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host)
   seppia_add_test(cpu models_qwen4_ple tests/cpu/models/qwen4_ple.cpp seppia_model_qwen4_host seppia_models_common_host)
+  seppia_add_test(cpu models_qwen4_tp_plan tests/cpu/models/qwen4_tp_plan.cpp seppia_model_qwen4_host)
   seppia_add_test(cpu models_nemochonk tests/cpu/models/nemochonk.cpp seppia_model_nemochonk_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host seppia_text seppia_image nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_muse_glimmer tests/cpu/models/muse_glimmer.cpp seppia_model_muse_glimmer_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_deepseek_probe tests/cpu/models/deepseek_probe.cpp seppia_model_deepseek_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host seppia_text seppia_image nlohmann_json::nlohmann_json)
