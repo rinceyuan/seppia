@@ -24,9 +24,17 @@ Heretic Q4_K_M, hybrid drafter, ctx 1M, seal4 KV, decode tok/s (one card -> TP2)
 - Ranks load their shard (`RuntimeConfig::tp_rank/tp_ranks`, `tp_local_config`), so kernels run
   on local head counts unchanged. Routed experts stay resident; `tp_mask_experts` drops
   non-local picks after the router (EP), and prefill MoE runs routed experts on rank 0 only.
-- Two all-reduces per layer: the mixer out-proj output (bf16, in place) and the MoE block partial
-  `routed + sigmoid(gate) * shared` (`tp_moe_partial`, f32 in, bf16 out) before
-  `hc_post_combine`. Paths that write `hc_state` inside the out-proj or MoE kernels are off.
+- Two collectives per layer, both chosen so TP rounds where one GPU rounds:
+  - Mixer: each rank scatters its heads' bf16 output into a zeroed full-width row
+    (`tp_scatter_cols`) and a bf16 all-reduce sums it with the peers' (x + 0 is exact), i.e. an
+    all-gather. Every rank then runs the full, replicated out-proj, so the mixer output is
+    bit-identical to one GPU.
+  - MoE: the routed partial (`tp_moe_partial`) is reduced in fp32 and rounded where the
+    single-GPU combine rounds it (bf16 for slot outputs, none for an fp32 accumulator); the
+    replicated shared expert joins in `hc_post_combine`. Prefill routed experts run on rank 0
+    and are broadcast with a bf16 all-reduce against zeros.
+  - Paths that write `hc_state` inside the out-proj or MoE kernels, and the GDN prefill fused
+    out-quant (row scales over local columns), are off under TP.
 - Host determinism: `TpAgree` carries rank 0's host decisions (cancel, `on_tokens` and hook
   results, sampler seed, draft-cost timings) to peers in program order, so ranks issue the same
   collectives. Peers get their own drafter replica (`ModelRuntime::bind_peer_drafter`).
@@ -47,6 +55,12 @@ Heretic Q4_K_M, hybrid drafter, ctx 1M, seal4 KV, decode tok/s (one card -> TP2)
   bitmasks) from `TpAgree` and ignores mutations.
 - Ranks must be on different GPUs: on one GPU a spinning collective can starve the peer's
   persistent kernels.
+- KV parking / restore (tier, prefix reuse): peer ranks map their KV and QSA pool heaps for the
+  lead GPU (`cuda::Heap::add_peer_access`), so `describe_page_segments` concatenates every
+  rank's segments and the engine's lead-device DMA packs and unpacks them as one blob.
+  `prepare_page_transfer` makes the transfer stream wait for each peer, `finalize_page_unpack`
+  makes each peer wait for it, and every `on_all` orders peers after the lead stream, so the
+  engine's lead-stream park fences cover peers too.
 
 ## Goal
 
@@ -61,18 +75,18 @@ low-latency all-reduce that lives inside CUDA graphs. No QEngine source is copie
 
 | Tensor group | Split | Notes |
 | --- | --- | --- |
-| Routed experts (256) | Expert parallel: rank r owns experts `e % ranks == r` | Router runs on every rank; non-owned slots contribute zero |
-| Shared expert | Column split of gate/up, row split of down | Partial sum joins the MoE partial |
-| GDN (30 layers) | Head split of q/k/v/z/b/a projections, conv1d channels and recurrent state | Out-proj row split -> partial |
-| Full attention (10 layers) | KV-head split (2 kv heads -> 1 per rank), q heads follow | SealKV pages are per-rank and halve |
+| Routed experts (256) | Expert parallel: rank r owns the contiguous block `[r E/R, (r+1) E/R)` | Router runs on every rank; non-owned slots contribute zero |
+| Shared expert | Replicated | Combined after the routed reduce, as on one GPU |
+| GDN (30 layers) | Head split of q/k/v/z/b/a projections, conv1d channels and recurrent state | Head outputs all-gathered; out-proj replicated |
+| Full attention (10 layers) | KV-head split (2 kv heads -> 1 per rank), q heads follow | SealKV pages are per-rank and halve; out-proj replicated |
 | QSA indexer | Replicated | Small, avoids a top-k exchange |
 | Hyper-connections, norms, router | Replicated | Every rank holds the full `hc_state` |
 | PLE table and conv | Replicated (host table is shared) | |
 | lm_head | Vocab split; local top-64 + all-gather merge | Spec verify keeps its candidate list |
 | Embedding | Replicated | |
 
-Every layer emits two partials (mixer out-proj and MoE+shared) that are summed with one
-all-reduce each before `hc_post_combine`. 40 layers -> 80 all-reduces per forward.
+Every layer runs two collectives (mixer head all-gather, routed MoE reduce).
+40 layers -> 80 collectives per forward.
 
 ## Communication layer (Wave A, landed)
 
@@ -91,8 +105,9 @@ all-reduce each before `hc_post_combine`. 40 layers -> 80 all-reduces per forwar
   collective ahead of its peers, so 4 slots never overwrite unread data.
 - Fixed-order summation makes every rank's result bit-identical, which keeps replicated
   state (`hc_state`, router decisions, sampling) in lockstep without a broadcast.
-- Inputs may be bf16 or fp32 (rounded to bf16 before the exchange); outputs are bf16 and/or
-  fp32. Sizes above one slot are split into consecutive collectives by the host wrapper.
+- Inputs may be bf16 or fp32. fp32 inputs use their own LL word (one fp32 value + 32-bit tag
+  `seq | 0x80000000`), so they are summed unrounded. Outputs are bf16 and/or fp32. Sizes above
+  one slot are split into consecutive collectives by the host wrapper.
 - A spin that exceeds `timeout_ns` traps instead of hanging, which surfaces a rank mismatch.
 
 Gate: L0 test `kernels_comm_all_reduce` checks exact sums, rank bit-identity, chunking,
@@ -107,15 +122,29 @@ row/column spans of every split tensor in local order. Under the GGUF tiled GDN 
 (v head j -> k head j % K) rank r keeps k heads `[rK/R, (r+1)K/R)` and v heads in `V/K` runs,
 which keeps the tiled map on local dims; grouped maps keep one contiguous run. Gated attention
 stores q and gate interleaved per head (`2 * head_dim` rows), so q heads stay contiguous.
-`tp_unsupported_reason()` rejects TP3/TP4 for Qwen4 (2 kv heads) and column cuts that miss a
-quant block boundary.
+`tp_unsupported_reason()` rejects TP3/TP4 for Qwen4 (2 kv heads). `gdn_out_cols` /
+`attn_o_cols` give the out-proj input columns each rank's heads produce (the all-gather map).
 
 Loading plan: on 48 GB cards the Q4_K_M GPU weights (~21 GB) fit per rank, so the first cut
 loads full tensors per rank and derives the local tensors from them. Single contiguous row
-spans become `weights::slice_rows()` views; multi-span rows (GDN q/k/v/z picks) and column
-cuts (`ssm_out`, `attn_output`, `ffn_down_shexp`) are gathered into new row-major buffers
-before any `s8tc` repack. Routed experts stay resident and EP is a routing mask. Physical
+spans become `weights::slice_rows()` views; multi-span rows (GDN q/k/v/z picks) are gathered
+into new row-major buffers before any `s8tc` repack. Out-projections and the shared expert
+stay whole. Routed experts stay resident and EP is a routing mask. Physical
 sharding (halving per-rank weight VRAM for longer context) follows once the runtime works.
+
+## Parity (`seppia validate --compare-logits`)
+
+Reference: upstream `main` on one RTX A6000 (6 prompts, 32 greedy decode steps, ctx 32k).
+
+| build | M=1 top1 | M=1 KL mean / max | M=8 top1 | R=20 top1 |
+|---|---|---|---|---|
+| this branch, TP off | 198/198 | 0 / 0 | 48/48 | 240/240 |
+| TP2, partial out-proj + sharded shared expert | 195/198 | 4.7e-3 / 0.109 | 48/48 | 236/240 |
+| TP2, replicated out-proj + shared expert | 195/198 | 3.8e-3 / 0.102 | 48/48 | 240/240 |
+
+The remaining M=1 flips are bf16 logit near-ties (top-2 gaps 0, 0, 0.375; validate's
+`--tie-margin` is 0.5). What still differs from one GPU is fp32 summation order: routed
+expert partials are summed per rank, and half-height projections pick their own split-K.
 
 ## Waves
 

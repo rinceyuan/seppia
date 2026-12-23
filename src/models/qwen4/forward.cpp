@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -1263,7 +1264,21 @@ void Qwen4Runtime::emit_attn_out(nn::Ctx& c, const weights::Dense& w,
                                  nn::Tensor<const __nv_bfloat16> in,
                                  nn::Tensor<__nv_bfloat16> out, bool in_q8_ready,
                                  const kernels_q4::HcWriteSpec* hc_write,
-                                 const nn::QuantAct* prefill_act) const {
+                                 const nn::QuantAct* prefill_act,
+                                 const kernels_q4::TpColSpans* tp_cols) const {
+    if (tp_cols != nullptr) {
+        SEPPIA_CHECK(hc_write == nullptr, "qwen4 tp: hc write needs the full projection input");
+        auto full = c.alloc<__nv_bfloat16>(in.rows, w.cols);
+        if (!c.is_measuring()) {
+            kernels_q4::tp_scatter_cols(in.data, in.rows, in.cols, *tp_cols, full.data, w.cols,
+                                        c.stream);
+        }
+        tp_all_reduce(c, {.in_bf16 = full.data,
+                          .out_bf16 = full.data,
+                          .elems = static_cast<std::int64_t>(full.numel())});
+        run_linear_bf16_prepared(c, w, full, out, false, nullptr);
+        return;
+    }
     if (hc_write != nullptr) {
         auto ws_sc = c.scope();
         const kernels::dense::Fp8A16Workspace fws =
@@ -1944,7 +1959,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                           core_out.data, q8.qs, q8.ds, state_->gdn_norm_counters, tokens,
                           deferred->tree_spec, banks, c.stream, ba_stride);
         }
-        emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write);
+        emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write, nullptr,
+                      tp_.active() ? &tp_.gdn_cols : nullptr);
         return out;
     }
 
@@ -2071,7 +2087,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
     nn::QuantAct qx_out{};
     const bool use_strided_z = merged_qkvz && tokens > 1;
     const bool can_fused_out_quant =
-        is_prefill && hc_write == nullptr && !norm_done && shape.head_dim == 128 &&
+        is_prefill && hc_write == nullptr && !tp_.active() && !norm_done && shape.head_dim == 128 &&
         (shape.v_heads == 8 || shape.v_heads == 16 || shape.v_heads == 32 || shape.v_heads == 64) &&
         tokens > kernels::dense::k_max_decode_m &&
         !uses_direct_dense_path(lw.gdn.out, tokens, cfg_.facts, cfg_.profile.precision.paths);
@@ -2126,7 +2142,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                                                  shape.rms_eps, core_out.data, c.stream);
         }
     }
-    emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write, qx_out.valid() ? &qx_out : nullptr);
+    emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write, qx_out.valid() ? &qx_out : nullptr,
+                  tp_.active() ? &tp_.gdn_cols : nullptr);
     return out;
 }
 
@@ -2401,7 +2418,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
                                attn_out.data);
     }
 
-    emit_attn_out(c, lw.qsa.o, attn_out, out, attn_q8_ready, hc_write);
+    emit_attn_out(c, lw.qsa.o, attn_out, out, attn_q8_ready, hc_write, nullptr,
+                  tp_.active() ? &tp_.attn_cols : nullptr);
     return out;
 }
 
@@ -2481,23 +2499,37 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     const auto tp_partial = tp_on ? c.alloc<float>(tokens, hidden) : nn::Tensor<float>{};
     const auto tp_block =
         tp_on ? c.alloc<__nv_bfloat16>(tokens, hidden) : nn::Tensor<__nv_bfloat16>{};
-    auto tp_combine = [&](const kernels_q4::TpMoePartialArgs& routed, const float* norm_w,
-                          nn::Tensor<__nv_bfloat16> norm_out, bool want_q8) {
-        kernels_q4::TpMoePartialArgs pa = routed;
-        pa.shared_out = shared_out.data;
-        pa.shared_gate_logit = shared_gate.data;
-        pa.out = tp_partial.data;
-        pa.tokens = tokens;
-        pa.hidden = hidden;
-        kernels_q4::tp_moe_partial(pa, c.stream);
-        tp_all_reduce(c, {.in_f32 = tp_partial.data,
-                          .out_bf16 = tp_block.data,
-                          .elems = static_cast<std::int64_t>(tp_partial.numel())});
+    auto tp_combine = [&](const kernels_q4::TpMoePartialArgs& routed,
+                          const __nv_bfloat16* routed_bf16, bool bf16_routed,
+                          const float* norm_w, nn::Tensor<__nv_bfloat16> norm_out, bool want_q8) {
+        const auto elems = static_cast<std::int64_t>(tp_block.numel());
+        bool round_routed = true;
+        if (bf16_routed) {
+            if (routed_bf16 == nullptr) {
+                CUDA_CHECK(cudaMemsetAsync(tp_block.data, 0,
+                                           tp_block.numel() * sizeof(__nv_bfloat16), c.stream));
+            }
+            tp_all_reduce(c, {.in_bf16 = routed_bf16 != nullptr ? routed_bf16 : tp_block.data,
+                              .out_bf16 = tp_block.data,
+                              .elems = elems});
+        } else {
+            kernels_q4::TpMoePartialArgs pa = routed;
+            pa.out = tp_partial.data;
+            pa.tokens = tokens;
+            pa.hidden = hidden;
+            kernels_q4::tp_moe_partial(pa, c.stream);
+            round_routed = routed.slots_f32 != nullptr;
+            tp_all_reduce(c, {.in_f32 = tp_partial.data,
+                              .out_bf16 = round_routed ? tp_block.data : nullptr,
+                              .out_f32 = round_routed ? nullptr : tp_partial.data,
+                              .elems = elems});
+        }
         const auto q8 = q8_scratch_if(want_q8 && norm_w != nullptr && norm_out.data != nullptr);
-        return kernels_q4::hc_post_combine(hc_state.data, nullptr, tp_block.data, nullptr,
-                                           nullptr, inject_w, norm_w, norm_out.data, tokens,
-                                           hidden, hc_count, model_.rms_norm_eps, c.stream, q8.qs,
-                                           q8.ds, cvec_dir);
+        return kernels_q4::hc_post_combine(
+            hc_state.data, round_routed ? nullptr : tp_partial.data,
+            round_routed ? tp_block.data : nullptr, shared_out.data, shared_gate.data, inject_w,
+            norm_w, norm_out.data, tokens, hidden, hc_count, model_.rms_norm_eps, c.stream, q8.qs,
+            q8.ds, cvec_dir);
     };
     const bool shared_swiglu_q8 =
         kernels::dense::can_gemv_swiglu_q8(lw.moe.shared_gate, lw.moe.shared_up, tokens);
@@ -2729,7 +2761,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                  .top_k = shape.top_k,
                  .experts = shape.experts,
                  .acc_f32 = moe_slots_f32 != nullptr ? nullptr : moe_acc.data},
-                next_norm_w, hc_norm_out, want_next_hc_q8);
+                nullptr, false, next_norm_w, hc_norm_out, want_next_hc_q8);
             if (hc_cache != nullptr) hc_cache->valid = false;
             return;
         }
@@ -2785,7 +2817,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                         nullptr, nullptr);
         }
         if (!c.is_measuring()) {
-            (void)tp_combine({.acc_bf16 = moe_bf16.data}, next_norm_w, hc_norm_out, false);
+            (void)tp_combine({}, moe_bf16.data, true, next_norm_w, hc_norm_out, false);
         }
         if (hc_cache != nullptr) hc_cache->valid = false;
         return;
@@ -2897,9 +2929,6 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                                 block_table, prefill_slices, batch_slots, hc_write_ptr)
                 : run_gdn_layer(c, lw, gdn_index(layer_idx, full_iv), x, x_q8_ready, is_prefill,
                                 deferred, slot_id, prefill_slices, batch_slots, hc_write_ptr);
-        tp_all_reduce(c, {.in_bf16 = attn_out.data,
-                          .out_bf16 = attn_out.data,
-                          .elems = static_cast<std::int64_t>(attn_out.numel())});
         hc_q8_valid = false;
         if (hc_cache != nullptr) {
             kernels_q4::HcReadPrefillArgs ra{};

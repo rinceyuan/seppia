@@ -46,7 +46,6 @@ void gather_gdn(checkpoint::Bundle& b, const std::string& gp, const TpGeometry& 
     gather_tensor(b, gp + "ssm_conv1d.weight", qkv_dim, s.gdn_qkv_rows);
     gather_tensor(b, gp + "ssm_a", g.gdn_v_heads, s.gdn_v_heads_pick);
     gather_tensor(b, gp + "ssm_dt.bias", g.gdn_v_heads, s.gdn_v_heads_pick);
-    gather_tensor(b, gp + "ssm_out.weight", g.hidden, Spans{{0, g.hidden}}, s.gdn_out_cols);
 }
 
 void gather_attn(checkpoint::Bundle& b, const std::string& gp, const TpGeometry& g,
@@ -57,7 +56,6 @@ void gather_attn(checkpoint::Bundle& b, const std::string& gp, const TpGeometry&
     gather_tensor(b, gp + "attn_q.weight", qg_rows, s.attn_qg_rows);
     gather_tensor(b, gp + "attn_k.weight", kv_rows, s.attn_k_rows);
     gather_tensor(b, gp + "attn_v.weight", kv_rows, s.attn_v_rows);
-    gather_tensor(b, gp + "attn_output.weight", g.hidden, Spans{{0, g.hidden}}, s.attn_o_cols);
 }
 
 }  // namespace
@@ -107,10 +105,6 @@ void apply_tp_shard(checkpoint::Bundle& bundle, const TpGeometry& g, const TpSha
         } else if (bundle.contains(gp + "attn_output.weight")) {
             gather_attn(bundle, gp, g, shard);
         }
-        gather_tensor(bundle, gp + "ffn_gate_shexp.weight", g.shared_inter, shard.shared_up_rows);
-        gather_tensor(bundle, gp + "ffn_up_shexp.weight", g.shared_inter, shard.shared_up_rows);
-        gather_tensor(bundle, gp + "ffn_down_shexp.weight", g.hidden, Spans{{0, g.hidden}},
-                      shard.shared_down_cols);
     }
 }
 
@@ -121,7 +115,6 @@ ModelConfig tp_local_config(const ModelConfig& global, const TpShard& shard) noe
     m.kv_heads = shard.kv_heads;
     m.gdn_k_heads = shard.gdn_k_heads;
     m.gdn_v_heads = shard.gdn_v_heads;
-    m.shared_inter_size = shard.shared_inter;
     m.kv_bytes_per_token_fp8 = global.kv_bytes_per_token_fp8 / shard.ranks;
     m.kv_bytes_per_token_fp16 = global.kv_bytes_per_token_fp16 / shard.ranks;
     return m;

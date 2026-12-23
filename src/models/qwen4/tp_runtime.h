@@ -106,6 +106,20 @@ class TpRuntime final : public ModelRuntime {
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
+    // race: page transfers run on a lead-device stream over every rank's KV (peer heaps are
+    // mapped for the lead device); prepare makes that stream wait for each peer, finalize makes
+    // each peer wait for it, and every later on_all orders peers after the lead stream.
+    void prepare_page_transfer(Stream stream, std::optional<SlotRef> state_slot) override;
+    bool describe_page_segments(std::span<const int32_t> page_ids,
+                                std::optional<SlotRef> state_slot,
+                                cuda::PackPlan& plan) const override;
+    void finalize_page_unpack(Stream stream, std::optional<SlotRef> state_slot) override;
+    std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
+                           void* dst_dev, std::size_t dst_cap_bytes, std::size_t byte_offset = 0,
+                           Stream aux_stream = nullptr) override;
+    void unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
+                      const void* src_dev, std::size_t src_bytes, std::size_t byte_offset = 0,
+                      Stream aux_stream = nullptr) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
     const float* run_step(int m) override;
@@ -205,6 +219,9 @@ class TpRuntime final : public ModelRuntime {
     mutable std::mutex alias_mu_;
     std::vector<std::array<const void*, kernels::comm::k_max_ranks>> buffer_alias_;
     std::vector<cuda::Event> lead_ready_;
+    std::vector<cuda::Event> peer_ready_;
+    cuda::Event transfer_done_;
+    cuda::DmaBatch park_dma_;
     int lead_depth_ = 0;
     int callback_depth_ = 0;
     std::atomic<bool> aborted_{false};

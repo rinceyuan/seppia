@@ -99,7 +99,9 @@ Case make_case(const std::vector<Rank>& ranks, std::int64_t elems, bool f32_in,
     LockGen gen(seed);
     for (const Rank& rk : ranks) {
         const std::vector<float> x = gen.vec(static_cast<std::size_t>(elems), 8.0f);
-        for (std::size_t i = 0; i < x.size(); ++i) c.ref[i] += round_bf16_f32(x[i]);
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            c.ref[i] += f32_in ? x[i] : round_bf16_f32(x[i]);
+        }
         cuda::DeviceGuard guard(rk.dev);
         if (f32_in) {
             c.in_f32.emplace_back(x);
@@ -142,9 +144,12 @@ void run_on_all(const gpu::PeerGroup& g, const std::vector<Rank>& ranks, Case& c
 
 void test_exact_sizes(const gpu::PeerGroup& g, const std::vector<Rank>& ranks) {
     const std::int64_t cap = comm::max_elems_per_collective(g.view(0));
-    const std::int64_t sizes[] = {1, 2, 3, 4, 7, k_hidden, k_hidden * 4, k_max_elems, 2 * cap + 5};
+    const std::int64_t cap_f32 = comm::max_elems_per_collective(g.view(0), true);
     std::uint64_t seed = 11;
     for (const bool f32_in : {false, true}) {
+        const std::int64_t big = f32_in ? cap_f32 : cap;
+        const std::int64_t sizes[] = {1, 2, 3, 4, 7, k_hidden, k_hidden * 4, k_max_elems,
+                                      big, big + 1, 2 * big + 5};
         for (const std::int64_t n : sizes) {
             Case c = make_case(ranks, n, f32_in, ++seed);
             run_on_all(g, ranks, c);

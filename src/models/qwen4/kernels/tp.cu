@@ -27,15 +27,9 @@ tp_mask_experts_kernel(int32_t* __restrict__ top_idx, float* __restrict__ top_wt
 __global__ void __launch_bounds__(k_threads)
 tp_moe_partial_kernel(const float* __restrict__ slots_f32, const int32_t* __restrict__ slot_idx,
                       int top_k, int experts, const float* __restrict__ acc_f32,
-                      const __nv_bfloat16* __restrict__ acc_bf16,
-                      const __nv_bfloat16* __restrict__ shared_out,
-                      const __nv_bfloat16* __restrict__ shared_gate_logit,
                       float* __restrict__ out, int hidden) {
     const int t = static_cast<int>(blockIdx.x);
     const std::size_t row = static_cast<std::size_t>(t) * hidden;
-    const float g = shared_out != nullptr
-                        ? 1.0f / (1.0f + expf(-__bfloat162float(shared_gate_logit[t])))
-                        : 0.0f;
     for (int d = static_cast<int>(threadIdx.x); d < hidden; d += k_threads) {
         float y = 0.0f;
         if (slots_f32 != nullptr) {
@@ -48,12 +42,28 @@ tp_moe_partial_kernel(const float* __restrict__ slots_f32, const int32_t* __rest
             }
         } else if (acc_f32 != nullptr) {
             y = acc_f32[row + d];
-        } else if (acc_bf16 != nullptr) {
-            y = __bfloat162float(acc_bf16[row + d]);
         }
-        if (shared_out != nullptr) y = fmaf(g, __bfloat162float(shared_out[row + d]), y);
         out[row + d] = y;
     }
+}
+
+__global__ void __launch_bounds__(k_threads)
+tp_scatter_cols_kernel(const __nv_bfloat16* __restrict__ local, int local_cols, TpColSpans spans,
+                       __nv_bfloat16* __restrict__ full, int full_cols) {
+    const std::size_t r = blockIdx.y;
+    const __nv_bfloat16* src = local + r * static_cast<std::size_t>(local_cols);
+    __nv_bfloat16* dst = full + r * static_cast<std::size_t>(full_cols);
+    const int j = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (j >= full_cols) return;
+    __nv_bfloat16 v = __float2bfloat16_rn(0.0f);
+    int off = 0;
+#pragma unroll
+    for (int s = 0; s < k_tp_max_col_spans; ++s) {
+        const int rel = j - spans.begin[s];
+        if (s < spans.count && rel >= 0 && rel < spans.width[s]) v = src[off + rel];
+        off += spans.width[s];
+    }
+    dst[j] = v;
 }
 
 }  // namespace
@@ -72,12 +82,30 @@ void tp_mask_experts(int32_t* top_idx, float* top_wts, int count, int expert_beg
 void tp_moe_partial(const TpMoePartialArgs& a, cudaStream_t stream) {
     if (a.tokens <= 0) return;
     SEPPIA_CHECK(a.out != nullptr && a.hidden > 0 &&
-                     (a.slots_f32 == nullptr || (a.slot_idx != nullptr && a.top_k > 0)) &&
-                     (a.shared_out == nullptr || a.shared_gate_logit != nullptr),
+                     (a.slots_f32 == nullptr || (a.slot_idx != nullptr && a.top_k > 0)),
                  "kernels_q4::tp_moe_partial: invalid args");
     tp_moe_partial_kernel<<<static_cast<unsigned>(a.tokens), k_threads, 0, stream>>>(
-        a.slots_f32, a.slot_idx, a.top_k, a.experts, a.acc_f32, a.acc_bf16, a.shared_out,
-        a.shared_gate_logit, a.out, a.hidden);
+        a.slots_f32, a.slot_idx, a.top_k, a.experts, a.acc_f32, a.out, a.hidden);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void tp_scatter_cols(const __nv_bfloat16* local, int rows, int local_cols, const TpColSpans& spans,
+                     __nv_bfloat16* full, int full_cols, cudaStream_t stream) {
+    if (rows <= 0) return;
+    int total = 0;
+    bool ok = spans.count > 0 && spans.count <= k_tp_max_col_spans;
+    for (int s = 0; ok && s < spans.count; ++s) {
+        ok = spans.begin[s] >= 0 && spans.width[s] > 0 &&
+             spans.begin[s] + spans.width[s] <= full_cols;
+        total += spans.width[s];
+    }
+    SEPPIA_CHECK(ok && total == local_cols && local != nullptr && full != nullptr &&
+                     rows <= 65535,
+                 "kernels_q4::tp_scatter_cols: invalid args");
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(full_cols, k_threads)),
+                    static_cast<unsigned>(rows));
+    tp_scatter_cols_kernel<<<grid, k_threads, 0, stream>>>(local, local_cols, spans, full,
+                                                           full_cols);
     CUDA_CHECK(cudaGetLastError());
 }
 

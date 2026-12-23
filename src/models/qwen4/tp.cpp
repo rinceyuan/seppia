@@ -15,6 +15,29 @@ TpSplit make_tp_split(const ModelConfig& global, int ranks, int rank) {
     return split;
 }
 
+kernels_q4::TpColSpans tp_col_spans(const Spans& cols) {
+    SEPPIA_CHECK(!cols.empty() && cols.size() <= kernels_q4::k_tp_max_col_spans,
+                 "qwen4 tp: output projection needs 1..8 column spans per rank");
+    kernels_q4::TpColSpans out{};
+    for (const Span& s : cols) {
+        out.begin[out.count] = static_cast<int>(s.begin);
+        out.width[out.count] = static_cast<int>(s.count);
+        ++out.count;
+    }
+    return out;
+}
+
+void Qwen4Runtime::grant_kv_peer_access(int device) {
+    if (!state_) return;
+    for (int f = 0; f < state_->num_full; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
+        state_->kv_k_heaps[fi].add_peer_access(device);
+        state_->kv_v_heaps[fi].add_peer_access(device);
+        state_->kv_aux_heaps[fi].add_peer_access(device);
+        state_->qsa_pool_heaps[fi].add_peer_access(device);
+    }
+}
+
 std::uint64_t Qwen4Runtime::tp_agree_u64(std::uint64_t value) const {
     if (!tp_.active() || tp_.agree == nullptr) return value;
     if (tp_.leader()) {

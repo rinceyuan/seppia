@@ -362,6 +362,7 @@ template <class Fn>
 auto TpRuntime::on_all(Fn&& fn) {
     using R = std::invoke_result_t<Fn&, Qwen4Runtime&, int>;
     SEPPIA_CHECK(lead_depth_ == 0, "qwen4 tp: runtime call nested in a rank 0 callback");
+    fence_peers_on_lead();
     const int n = static_cast<int>(ranks_.size());
     using Out = std::conditional_t<std::is_void_v<R>, int, std::vector<std::optional<R>>>;
     Out out{};
@@ -438,11 +439,19 @@ TpRuntime::TpRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                              .agree = &agree_,
                              .rank = r,
                              .ranks = n,
-                             .experts = rt.tp_split()->shard.experts});
+                             .experts = rt.tp_split()->shard.experts,
+                             .attn_cols = tp_col_spans(rt.tp_split()->shard.attn_o_cols),
+                             .gdn_cols = tp_col_spans(rt.tp_split()->shard.gdn_out_cols)});
     }
     {
         cuda::DeviceGuard guard(devices_.front());
         for (int r = 1; r < n; ++r) lead_ready_.push_back(cuda::Event::create());
+        transfer_done_ = cuda::Event::create(cudaEventDisableTiming);
+    }
+    for (int r = 1; r < n; ++r) {
+        cuda::DeviceGuard guard(devices_[static_cast<std::size_t>(r)]);
+        peer_ready_.push_back(cuda::Event::create(cudaEventDisableTiming));
+        ranks_[static_cast<std::size_t>(r)]->grant_kv_peer_access(devices_.front());
     }
     log::info("qwen4 tp: ranks=" + std::to_string(n) + " devices=" + join_devices(devices_) +
               " links: " + gpu::describe_peer_links(devices_));
@@ -493,11 +502,65 @@ const float* TpRuntime::peer_logits(int rank, const float* lead_logits) const {
 }
 
 void TpRuntime::fence_peers_on_lead() {
+    if (lead_ready_.size() + 1 != ranks_.size()) return;
+    cuda::DeviceGuard guard(devices_.front());
     for (std::size_t r = 1; r < ranks_.size(); ++r) {
         cuda::Event& ev = lead_ready_[r - 1];
         ev.record(lead().stream());
         CUDA_CHECK(cudaStreamWaitEvent(ranks_[r]->stream(), ev.get(), 0));
     }
+}
+
+void TpRuntime::prepare_page_transfer(Stream stream, std::optional<SlotRef> state_slot) {
+    on_all_nestable([stream, state_slot](Qwen4Runtime& rt, int r) {
+        rt.prepare_page_transfer(r == 0 ? stream : rt.stream(), state_slot);
+    });
+    for (std::size_t r = 1; r < ranks_.size(); ++r) {
+        cuda::DeviceGuard guard(devices_[r]);
+        peer_ready_[r - 1].record(ranks_[r]->stream());
+        CUDA_CHECK(cudaStreamWaitEvent(stream, peer_ready_[r - 1].get(), 0));
+    }
+}
+
+bool TpRuntime::describe_page_segments(std::span<const int32_t> page_ids,
+                                       std::optional<SlotRef> state_slot,
+                                       cuda::PackPlan& plan) const {
+    plan.clear();
+    cuda::PackPlan rank_plan;
+    for (const auto& rt : ranks_) {
+        if (!rt->describe_page_segments(page_ids, state_slot, rank_plan)) return false;
+        for (const cuda::DeviceSegment& seg : rank_plan.segments) plan.push(seg.ptr, seg.bytes);
+    }
+    return true;
+}
+
+void TpRuntime::finalize_page_unpack(Stream stream, std::optional<SlotRef> state_slot) {
+    {
+        cuda::DeviceGuard guard(devices_.front());
+        transfer_done_.record(stream);
+    }
+    for (std::size_t r = 1; r < ranks_.size(); ++r) {
+        cuda::DeviceGuard guard(devices_[r]);
+        CUDA_CHECK(cudaStreamWaitEvent(ranks_[r]->stream(), transfer_done_.get(), 0));
+    }
+    on_all_nestable([stream, state_slot](Qwen4Runtime& rt, int r) {
+        rt.finalize_page_unpack(r == 0 ? stream : rt.stream(), state_slot);
+    });
+}
+
+std::size_t TpRuntime::pack_pages(std::span<const int32_t> page_ids,
+                                  std::optional<SlotRef> state_slot, void* dst_dev,
+                                  std::size_t dst_cap_bytes, std::size_t byte_offset,
+                                  Stream aux_stream) {
+    return pack_runtime_pages(*this, park_dma_, page_ids, state_slot, dst_dev, dst_cap_bytes,
+                              byte_offset, aux_stream);
+}
+
+void TpRuntime::unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
+                             const void* src_dev, std::size_t src_bytes, std::size_t byte_offset,
+                             Stream aux_stream) {
+    unpack_runtime_pages(*this, park_dma_, page_ids, state_slot, src_dev, src_bytes, byte_offset,
+                         aux_stream);
 }
 
 void TpRuntime::sync_pending_draft_prompt() noexcept {
@@ -533,6 +596,9 @@ void TpRuntime::bind_peer_drafter(int peer, draft::Drafter* drafter) {
 
 void TpRuntime::init_batch_pool(const PoolConfig& cfg) {
     on_all([&](Qwen4Runtime& rt, int) { rt.init_batch_pool(cfg); });
+    for (std::size_t r = 1; r < ranks_.size(); ++r) {
+        ranks_[r]->grant_kv_peer_access(devices_.front());
+    }
 }
 
 void TpRuntime::warm_batch_graphs(std::span<const int> slot_buckets,

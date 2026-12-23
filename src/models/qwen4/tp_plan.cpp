@@ -56,18 +56,7 @@ std::string divisibility_reason(const TpGeometry& g, int ranks) {
         return "gdn_v_heads not a multiple of gdn_k_heads";
     }
     if (bad(g.experts)) return "experts not divisible by ranks";
-    if (bad(g.shared_inter)) return "shared_inter not divisible by ranks";
     if (bad(g.vocab)) return "vocab not divisible by ranks";
-    return {};
-}
-
-std::string alignment_reason(const TpGeometry& g, int ranks) {
-    const int align = g.col_align > 0 ? g.col_align : 1;
-    const int gdn_run_heads = g.gdn_head_map == TpHeadMap::grouped ? g.gdn_v_heads / ranks
-                                                                   : g.gdn_k_heads / ranks;
-    if ((gdn_run_heads * g.gdn_head_dim) % align != 0) return "ssm_out column cut off block";
-    if ((g.q_heads / ranks * g.head_dim) % align != 0) return "attn_output column cut off block";
-    if ((g.shared_inter / ranks) % align != 0) return "ffn_down_shexp column cut off block";
     return {};
 }
 
@@ -117,7 +106,6 @@ TpGeometry tp_geometry(const ModelConfig& model, TpHeadMap gdn_head_map) noexcep
     g.gdn_v_heads = model.gdn_v_heads;
     g.gdn_head_dim = model.gdn_head_dim;
     g.experts = model.experts;
-    g.shared_inter = model.shared_inter_size;
     g.vocab = model.vocab_size;
     g.gdn_head_map = gdn_head_map;
     return g;
@@ -126,8 +114,7 @@ TpGeometry tp_geometry(const ModelConfig& model, TpHeadMap gdn_head_map) noexcep
 std::string tp_unsupported_reason(const TpGeometry& g, int ranks) {
     if (ranks < 1 || ranks > k_max_ranks) return "ranks must be in [1, 4]";
     if (g.hidden <= 0 || g.head_dim <= 0 || g.gdn_head_dim <= 0) return "missing model dims";
-    std::string why = divisibility_reason(g, ranks);
-    return why.empty() ? alignment_reason(g, ranks) : why;
+    return divisibility_reason(g, ranks);
 }
 
 TpShard plan_tp_shard(const TpGeometry& g, int ranks, int rank) {
@@ -141,13 +128,10 @@ TpShard plan_tp_shard(const TpGeometry& g, int ranks, int rank) {
     s.kv_heads = g.kv_heads / ranks;
     s.gdn_k_heads = g.gdn_k_heads / ranks;
     s.gdn_v_heads = g.gdn_v_heads / ranks;
-    s.shared_inter = g.shared_inter / ranks;
     s.experts = even_part(g.experts, ranks, rank);
     s.vocab = even_part(g.vocab, ranks, rank);
     plan_gdn(g, s);
     plan_attn(g, s);
-    s.shared_up_rows = one(static_cast<std::int64_t>(s.shared_inter) * rank, s.shared_inter);
-    s.shared_down_cols = s.shared_up_rows;
     return s;
 }
 

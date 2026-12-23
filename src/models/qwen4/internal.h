@@ -778,6 +778,7 @@ class Qwen4Runtime final : public ModelRuntime {
     std::size_t measure_prefill_scratch_bytes(int m_chunk) const;
     std::size_t measure_step_scratch_bytes(const StepGraphKey& key) const;
     void bind_tp(const TpBinding& tp) noexcept { tp_ = tp; }
+    void grant_kv_peer_access(int device);
     const std::optional<TpSplit>& tp_split() const noexcept { return tp_split_; }
     const TpBinding& tp() const noexcept { return tp_; }
     KvMemoryStats kv_memory_stats() const noexcept override {
@@ -863,7 +864,8 @@ class Qwen4Runtime final : public ModelRuntime {
     void emit_attn_out(nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> in,
                        nn::Tensor<__nv_bfloat16> out, bool in_q8_ready,
                        const kernels_q4::HcWriteSpec* hc_write,
-                       const nn::QuantAct* prefill_act = nullptr) const;
+                       const nn::QuantAct* prefill_act = nullptr,
+                       const kernels_q4::TpColSpans* tp_cols = nullptr) const;
     void shift_slot_ple_prev(int slot_id, std::span<const int32_t> tokens) noexcept;
     void stage_embed_if_host(std::span<const int32_t> tokens);
     void wait_step_in_consumed() noexcept;

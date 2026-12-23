@@ -11,7 +11,8 @@ namespace seppia::kernels::comm {
 inline constexpr int k_max_ranks = 4;
 // No race on slot reuse: a rank runs at most one collective ahead, so 4 slots suffice.
 inline constexpr int k_slots = 4;
-// One 8-byte LL word: three bf16 values and a 16-bit tag published by a single store.
+// One 8-byte LL word published by a single store: three bf16 values and a 16-bit tag, or one
+// fp32 value and a 32-bit tag.
 inline constexpr int k_vals_per_word = 3;
 inline constexpr std::uint64_t k_default_timeout_ns = 10'000'000'000ULL;
 
@@ -43,12 +44,13 @@ struct AllReduceArgs {
 static_assert(std::is_trivially_copyable_v<RankView>);
 static_assert(std::is_trivially_copyable_v<AllReduceArgs>);
 
-// out = sum over ranks of bf16(in), summed in fp32 in rank order 0..ranks-1, so every rank
-// gets bit-identical results. Exactly one input and at least one output must be set. Every rank
-// must issue the same sequence of collectives with the same elems; sizes above one slot run as
+// out = sum over ranks of in, summed in fp32 in rank order 0..ranks-1, so every rank gets
+// bit-identical results. bf16 inputs travel three per LL word; f32 inputs travel unrounded, one
+// per LL word. Exactly one input and at least one output must be set. Every rank must issue the
+// same sequence of collectives with the same elems and input type; sizes above one slot run as
 // consecutive collectives. No host sync; safe inside CUDA graph capture.
 void all_reduce(const RankView& view, const AllReduceArgs& args, cudaStream_t stream);
 
-std::int64_t max_elems_per_collective(const RankView& view) noexcept;
+std::int64_t max_elems_per_collective(const RankView& view, bool f32_in = false) noexcept;
 
 }  // namespace seppia::kernels::comm

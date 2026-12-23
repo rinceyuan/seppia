@@ -31,17 +31,15 @@ struct TpGeometry {
     int gdn_v_heads = 0;
     int gdn_head_dim = 0;
     int experts = 0;
-    int shared_inter = 0;
     int vocab = 0;
     TpHeadMap gdn_head_map = TpHeadMap::tiled;
-    // layout: column splits cut quantized rows along the input dim, so cuts sit on block bounds.
-    int col_align = 256;
 };
 
 TpGeometry tp_geometry(const ModelConfig& model, TpHeadMap gdn_head_map) noexcept;
 
-// Global rows/columns one rank keeps, in local order. The local head layout keeps the global
-// head map (grouped or tiled), so kernels run unchanged on local dims.
+// Global rows one rank keeps, in local order. The local head layout keeps the global head map
+// (grouped or tiled), so kernels run unchanged on local dims. gdn_out_cols / attn_o_cols are the
+// columns of the replicated output projection that this rank's heads produce.
 struct TpShard {
     int rank = 0;
     int ranks = 1;
@@ -49,7 +47,6 @@ struct TpShard {
     int kv_heads = 0;
     int gdn_k_heads = 0;
     int gdn_v_heads = 0;
-    int shared_inter = 0;
     Span experts{};
     Span vocab{};
     Spans gdn_v_heads_pick;
@@ -63,8 +60,6 @@ struct TpShard {
     Spans attn_k_rows;
     Spans attn_v_rows;
     Spans attn_o_cols;
-    Spans shared_up_rows;
-    Spans shared_down_cols;
 };
 
 std::string tp_unsupported_reason(const TpGeometry& g, int ranks);
