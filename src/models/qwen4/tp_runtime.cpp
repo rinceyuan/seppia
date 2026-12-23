@@ -6,13 +6,16 @@
 
 #include <cuda_runtime.h>
 
-#include <cstdio>
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 
 namespace seppia::models::qwen4 {
@@ -93,13 +96,15 @@ class FollowConstraint final : public TokenConstraint {
   public:
     FollowConstraint(TpAgree& agree, int rank) : agree_(agree), rank_(rank) {}
 
-    bool is_active() const noexcept override { return get() != 0; }
-    bool may_activate_mid_round() const noexcept override { return get() != 0; }
-    bool may_activate_within(int) const noexcept override { return get() != 0; }
-    int remaining_before_forced_close() const noexcept override { return get_int(); }
+    bool is_active() const noexcept override { return get_or(0) != 0; }
+    bool may_activate_mid_round() const noexcept override { return get_or(0) != 0; }
+    bool may_activate_within(int) const noexcept override { return get_or(0) != 0; }
+    int remaining_before_forced_close() const noexcept override {
+        return static_cast<int>(static_cast<std::uint32_t>(get_or(0xFFFFFFFFULL)));
+    }
     std::span<const int32_t> pending_forced_tokens() const noexcept override {
-        forced_.resize(static_cast<std::size_t>(get()));
-        for (int32_t& v : forced_) v = static_cast<int32_t>(static_cast<std::uint32_t>(get()));
+        forced_.resize(static_cast<std::size_t>(get_or(0)));
+        for (int32_t& v : forced_) v = static_cast<int32_t>(static_cast<std::uint32_t>(get_or(0)));
         return forced_;
     }
     bool fill_bitmask(uint32_t* dst_words, int word_count) override {
@@ -121,6 +126,15 @@ class FollowConstraint final : public TokenConstraint {
   private:
     std::uint64_t get() const { return agree_.follow(rank_); }
     int get_int() const { return static_cast<int>(static_cast<std::uint32_t>(get())); }
+    // race: noexcept overrides cannot throw TpAborted; they return an inert value and the peer
+    // unwinds at its next throwing agree point.
+    std::uint64_t get_or(std::uint64_t inert) const noexcept {
+        try {
+            return get();
+        } catch (...) {
+            return inert;
+        }
+    }
 
     TpAgree& agree_;
     int rank_;
@@ -195,56 +209,153 @@ void TpRuntime::join_peers(std::exception_ptr lead_error) {
             if (!peer_error) peer_error = std::current_exception();
         }
     }
-    if (lead_error) std::rethrow_exception(lead_error);
-    if (peer_error) std::rethrow_exception(peer_error);
+    if (!lead_error && !peer_error) return;
+    recover_after_failure();
+    auto is_abort = [](const std::exception_ptr& e) {
+        try {
+            std::rethrow_exception(e);
+        } catch (const TpAborted&) {
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+    if (lead_error && (!peer_error || !is_abort(lead_error))) std::rethrow_exception(lead_error);
+    std::rethrow_exception(peer_error);
 }
 
-void TpRuntime::publish_nested(bool go, std::uint64_t tokens_hash) {
-    NestedBatch batch{std::exchange(pending_nested_, {}), go, tokens_hash};
+void TpRuntime::poison() noexcept {
+    aborted_.store(true, std::memory_order_release);
+    agree_.abort();
+    for (NestedQueue& q : nested_) {
+        { std::lock_guard lk(q.mu); }
+        q.cv.notify_all();
+    }
+}
+
+void TpRuntime::recover_after_failure() {
+    using clock = std::chrono::steady_clock;
+    // race: a rank may still spin in a collective its peer never issued; the all-reduce traps
+    // after its timeout, so waiting past that bound tells a drained group from a lost one.
+    const auto deadline = clock::now() + std::chrono::seconds(30);
+    std::string lost;
+    for (std::size_t r = 0; r < ranks_.size() && lost.empty(); ++r) {
+        cuda::NothrowDeviceGuard guard(devices_[r]);
+        cudaError_t err = cudaErrorNotReady;
+        while ((err = cudaStreamQuery(ranks_[r]->stream())) == cudaErrorNotReady) {
+            if (clock::now() > deadline) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            lost = "rank " + std::to_string(r) + " (device " + std::to_string(devices_[r]) +
+                   "): " + cudaGetErrorString(err);
+        }
+    }
+    if (!lost.empty()) {
+        log::error("qwen4 tp: collective state lost after a failed call, " + lost +
+                   "; aborting so a supervisor can restart the server");
+        std::abort();
+    }
+    group_.clear_state();
+    agree_.clear();
+    for (NestedQueue& q : nested_) {
+        std::lock_guard lk(q.mu);
+        q.items.clear();
+        q.sent = 0;
+        q.done = 0;
+    }
+    aborted_.store(false, std::memory_order_release);
+}
+
+void TpRuntime::end_callback(bool go, std::uint64_t tokens_hash) {
     for (std::size_t r = 1; r < ranks_.size(); ++r) {
         NestedQueue& q = nested_[r];
         {
             std::lock_guard lk(q.mu);
-            q.batches.push_back(batch);
+            q.items.push_back(NestedItem{{}, go, tokens_hash});
         }
         q.cv.notify_all();
     }
 }
 
-bool TpRuntime::drain_nested(int rank, std::uint64_t tokens_hash) {
+bool TpRuntime::follow_callback(int rank, std::uint64_t tokens_hash) {
     NestedQueue& q = nested_[static_cast<std::size_t>(rank)];
-    NestedBatch batch;
-    {
+    for (;;) {
+        NestedItem item;
+        {
+            std::unique_lock lk(q.mu);
+            q.cv.wait(lk, [&] {
+                return aborted_.load(std::memory_order_acquire) || !q.items.empty();
+            });
+            if (aborted_.load(std::memory_order_acquire)) throw TpAborted();
+            item = std::move(q.items.front());
+            q.items.pop_front();
+        }
+        if (item.op) {
+            item.op(*ranks_[static_cast<std::size_t>(rank)], rank);
+            {
+                std::lock_guard lk(q.mu);
+                ++q.done;
+            }
+            q.cv.notify_all();
+            continue;
+        }
+        if (item.tokens_hash != tokens_hash) {
+            // race: diverged token streams would feed mismatched partial sums into every later
+            // all-reduce; rank 0 is already past this point, so stop instead of hanging.
+            log::error("qwen4 tp: rank " + std::to_string(rank) +
+                       " token stream diverged from rank 0; aborting");
+            std::abort();
+        }
+        return item.go;
+    }
+}
+
+void TpRuntime::wait_nested_done() {
+    for (std::size_t r = 1; r < ranks_.size(); ++r) {
+        NestedQueue& q = nested_[r];
         std::unique_lock lk(q.mu);
-        q.cv.wait(lk, [&] { return !q.batches.empty(); });
-        batch = std::move(q.batches.front());
-        q.batches.pop_front();
+        q.cv.wait(lk, [&] { return aborted_.load(std::memory_order_acquire) || q.done >= q.sent; });
+        if (aborted_.load(std::memory_order_acquire)) throw TpAborted();
     }
-    if (batch.tokens_hash != tokens_hash) {
-        // race: diverged token streams would feed mismatched partial sums into every later
-        // all-reduce; rank 0 is already past this point, so stop the process instead of hanging.
-        std::fprintf(stderr, "[seppia:tp] FATAL rank %d token stream diverged from rank 0\n",
-                     rank);
-        std::fflush(stderr);
-        std::abort();
-    }
-    for (NestedOp& op : batch.ops) op(*ranks_[static_cast<std::size_t>(rank)], rank);
-    return batch.go;
 }
 
 template <class Fn>
 auto TpRuntime::on_all_nestable(Fn fn) {
     using R = std::invoke_result_t<Fn&, Qwen4Runtime&, int>;
     if (lead_depth_ == 0) return on_all(fn);
-    pending_nested_.push_back([fn](Qwen4Runtime& rt, int r) mutable { (void)fn(rt, r); });
-    cuda::DeviceGuard guard(devices_.front());
-    if constexpr (std::is_void_v<R>) {
-        fn(*ranks_.front(), 0);
-    } else {
-        std::vector<std::optional<R>> out(ranks_.size());
-        out.front().emplace(fn(*ranks_.front(), 0));
-        return out;
+    SEPPIA_CHECK(callback_depth_ > 0,
+                 "qwen4 tp: runtime call from rank 0 work that peers cannot replay");
+    const std::size_t n = ranks_.size();
+    using Out = std::conditional_t<std::is_void_v<R>, int, std::vector<std::optional<R>>>;
+    auto out = std::make_shared<Out>();
+    if constexpr (!std::is_void_v<R>) out->resize(n);
+    for (std::size_t r = 1; r < n; ++r) {
+        NestedQueue& q = nested_[r];
+        {
+            std::lock_guard lk(q.mu);
+            q.items.push_back(NestedItem{[fn, out](Qwen4Runtime& rt, int rank) mutable {
+                if constexpr (std::is_void_v<R>) {
+                    fn(rt, rank);
+                } else {
+                    (*out)[static_cast<std::size_t>(rank)].emplace(fn(rt, rank));
+                }
+            }});
+            ++q.sent;
+        }
+        q.cv.notify_all();
     }
+    {
+        cuda::DeviceGuard guard(devices_.front());
+        if constexpr (std::is_void_v<R>) {
+            fn(*ranks_.front(), 0);
+        } else {
+            out->front().emplace(fn(*ranks_.front(), 0));
+        }
+    }
+    wait_nested_done();
+    if constexpr (!std::is_void_v<R>) return std::move(*out);
 }
 
 template <class Fn>
@@ -252,43 +363,38 @@ auto TpRuntime::on_all(Fn&& fn) {
     using R = std::invoke_result_t<Fn&, Qwen4Runtime&, int>;
     SEPPIA_CHECK(lead_depth_ == 0, "qwen4 tp: runtime call nested in a rank 0 callback");
     const int n = static_cast<int>(ranks_.size());
-    struct LeadScope {
-        int& depth;
-        explicit LeadScope(int& d) : depth(d) { ++depth; }
-        ~LeadScope() { --depth; }
+    using Out = std::conditional_t<std::is_void_v<R>, int, std::vector<std::optional<R>>>;
+    Out out{};
+    if constexpr (!std::is_void_v<R>) out.resize(static_cast<std::size_t>(n));
+    auto run = [&](int r) {
+        Qwen4Runtime& rt = *ranks_[static_cast<std::size_t>(r)];
+        if constexpr (std::is_void_v<R>) {
+            fn(rt, r);
+        } else {
+            out[static_cast<std::size_t>(r)].emplace(fn(rt, r));
+        }
     };
-    if constexpr (std::is_void_v<R>) {
-        for (int r = 1; r < n; ++r) {
-            workers_[static_cast<std::size_t>(r - 1)]->post(
-                [this, r, &fn] { fn(*ranks_[static_cast<std::size_t>(r)], r); });
-        }
-        std::exception_ptr err;
-        try {
-            cuda::DeviceGuard guard(devices_.front());
-            LeadScope lead(lead_depth_);
-            fn(*ranks_.front(), 0);
-        } catch (...) {
-            err = std::current_exception();
-        }
-        join_peers(err);
-    } else {
-        std::vector<std::optional<R>> out(static_cast<std::size_t>(n));
-        for (int r = 1; r < n; ++r) {
-            workers_[static_cast<std::size_t>(r - 1)]->post([this, r, &fn, &out] {
-                out[static_cast<std::size_t>(r)].emplace(fn(*ranks_[static_cast<std::size_t>(r)], r));
-            });
-        }
-        std::exception_ptr err;
-        try {
-            cuda::DeviceGuard guard(devices_.front());
-            LeadScope lead(lead_depth_);
-            out.front().emplace(fn(*ranks_.front(), 0));
-        } catch (...) {
-            err = std::current_exception();
-        }
-        join_peers(err);
-        return out;
+    for (int r = 1; r < n; ++r) {
+        workers_[static_cast<std::size_t>(r - 1)]->post([this, r, &run] {
+            try {
+                run(r);
+            } catch (...) {
+                poison();
+                throw;
+            }
+        });
     }
+    std::exception_ptr err;
+    try {
+        cuda::DeviceGuard guard(devices_.front());
+        DepthScope lead(lead_depth_);
+        run(0);
+    } catch (...) {
+        err = std::current_exception();
+        poison();
+    }
+    join_peers(err);
+    if constexpr (!std::is_void_v<R>) return out;
 }
 
 TpRuntime::TpRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
@@ -297,6 +403,9 @@ TpRuntime::TpRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     SEPPIA_CHECK(n >= 2 && n <= kernels::comm::k_max_ranks,
                  "qwen4 tp: need 2..4 devices, got " + std::to_string(n));
     SEPPIA_CHECK(!edit_plan.is_active(), "qwen4 tp: steering is not supported");
+    const std::unordered_set<int> distinct(devices_.begin(), devices_.end());
+    SEPPIA_CHECK(distinct.size() == devices_.size(),
+                 "qwen4 tp: every rank needs its own GPU, got " + join_devices(devices_));
     ranks_.resize(static_cast<std::size_t>(n));
     for (int r = 1; r < n; ++r) {
         workers_.push_back(std::make_unique<TpWorker>(devices_[static_cast<std::size_t>(r)]));
@@ -434,20 +543,22 @@ void TpRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
     });
 }
 
+// layout: a rank that maps fewer pages (VRAM-clamped grow) bounds the pool; pages mapped only on
+// other ranks stay unused, so no rank ever touches a page id it has not mapped.
 int TpRuntime::grow_kv_pages(int target_pages) {
     const auto got = on_all_nestable(
         [target_pages](Qwen4Runtime& rt, int) { return rt.grow_kv_pages(target_pages); });
-    for (const auto& g : got) {
-        SEPPIA_CHECK(!g.has_value() || *g == *got.front(),
-                     "qwen4 tp: ranks grew KV pages unevenly");
-    }
-    return *got.front();
+    int pages = *got.front();
+    for (const auto& g : got) pages = std::min(pages, g.value());
+    return pages;
 }
 
 int TpRuntime::shrink_kv_pages(int target_pages) {
     const auto got = on_all_nestable(
         [target_pages](Qwen4Runtime& rt, int) { return rt.shrink_kv_pages(target_pages); });
-    return *got.front();
+    int pages = *got.front();
+    for (const auto& g : got) pages = std::min(pages, g.value());
+    return pages;
 }
 
 void TpRuntime::reset_state() {
@@ -581,8 +692,9 @@ SpecStats TpRuntime::run_spec_decode(const float* first_logits_dev, int start_po
     TokensFn lead_tokens;
     if (on_tokens) {
         lead_tokens = [&](std::span<const int32_t> t) {
+            const DepthScope in_callback(callback_depth_);
             const bool go = on_tokens(t);
-            publish_nested(go, hash_tokens(t));
+            end_callback(go, hash_tokens(t));
             return go;
         };
     }
@@ -591,15 +703,17 @@ SpecStats TpRuntime::run_spec_decode(const float* first_logits_dev, int start_po
         lead_hook = *hook;
         if (hook->before_round) {
             lead_hook.before_round = [&](int pos, int rows) {
+                const DepthScope in_callback(callback_depth_);
                 const bool go = hook->before_round(pos, rows);
-                publish_nested(go, round_key(pos, rows));
+                end_callback(go, round_key(pos, rows));
                 return go;
             };
         }
         if (hook->after_round) {
             lead_hook.after_round = [&](int pos, std::span<const int32_t> t) {
+                const DepthScope in_callback(callback_depth_);
                 const bool go = hook->after_round(pos, t);
-                publish_nested(go, hash_tokens(t, static_cast<std::uint64_t>(pos) << 20));
+                end_callback(go, hash_tokens(t, static_cast<std::uint64_t>(pos) << 20));
                 return go;
             };
         }
@@ -623,18 +737,18 @@ SpecStats TpRuntime::run_spec_decode(const float* first_logits_dev, int start_po
         TokensFn follow_tokens;
         if (on_tokens) {
             follow_tokens = [this, r](std::span<const int32_t> t) {
-                return drain_nested(r, hash_tokens(t));
+                return follow_callback(r, hash_tokens(t));
             };
         }
         SpecRoundHook follow_hook{};
         if (hook != nullptr && hook->before_round) {
             follow_hook.before_round = [this, r](int pos, int rows) {
-                return drain_nested(r, round_key(pos, rows));
+                return follow_callback(r, round_key(pos, rows));
             };
         }
         if (hook != nullptr && hook->after_round) {
             follow_hook.after_round = [this, r](int pos, std::span<const int32_t> t) {
-                return drain_nested(r, hash_tokens(t, static_cast<std::uint64_t>(pos) << 20));
+                return follow_callback(r, hash_tokens(t, static_cast<std::uint64_t>(pos) << 20));
             };
         }
         return rt.run_spec_decode(peer_logits(r, first_logits_dev), start_pos, max_new_tokens,
@@ -642,7 +756,6 @@ SpecStats TpRuntime::run_spec_decode(const float* first_logits_dev, int start_po
                                   CancelToken{}, prompt_ids,
                                   hook != nullptr ? &follow_hook : nullptr);
     });
-    SEPPIA_CHECK(pending_nested_.empty(), "qwen4 tp: nested runtime calls left unpublished");
     return *got.front();
 }
 

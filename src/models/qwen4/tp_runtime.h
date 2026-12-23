@@ -4,6 +4,7 @@
 #include "models/qwen4/internal.h"
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -154,30 +155,45 @@ class TpRuntime final : public ModelRuntime {
     const void* peer_alias(int rank, const void* lead_ptr) const;
     void note_alias(const void* lead_ptr, int rank, const void* rank_ptr);
     void fence_peers_on_lead();
-    // race: runs fn(runtime, rank) on every rank concurrently; returns every rank's result.
+    // race: runs fn(runtime, rank) on every rank concurrently; returns every rank's result. If any
+    // rank throws, the others are woken (TpAborted), the group is drained and reset, and the first
+    // real error is rethrown; a group that cannot be drained aborts the process.
     template <class Fn>
     auto on_all(Fn&& fn);
     // race: like on_all, but fn captures by value; a call made from inside a rank 0 callback (e.g.
-    // on_tokens) runs on rank 0 now and is replayed on peers at the same callback point.
+    // on_tokens) runs on rank 0 and on every peer at the same callback point, and returns every
+    // rank's result once all have finished.
     template <class Fn>
     auto on_all_nestable(Fn fn);
     void join_peers(std::exception_ptr lead_error);
-    // race: a rank 0 callback publishes its nested calls with its return value and the hash of
-    // the tokens it saw; the peer replica replays the calls, checks the hash and returns the same
+    void poison() noexcept;
+    void recover_after_failure();
+    // race: rank 0 ends a callback with its return value and the hash of the tokens it saw; the
+    // peer replica runs the nested ops queued before it, checks the hash and returns the same
     // value, so short-circuited callback chains stay in lockstep.
-    void publish_nested(bool go, std::uint64_t tokens_hash);
-    bool drain_nested(int rank, std::uint64_t tokens_hash);
+    void end_callback(bool go, std::uint64_t tokens_hash);
+    bool follow_callback(int rank, std::uint64_t tokens_hash);
+    void wait_nested_done();
 
     using NestedOp = std::function<void(Qwen4Runtime&, int)>;
-    struct NestedBatch {
-        std::vector<NestedOp> ops;
+    struct NestedItem {
+        NestedOp op;
         bool go = true;
         std::uint64_t tokens_hash = 0;
     };
     struct NestedQueue {
         std::mutex mu;
         std::condition_variable cv;
-        std::deque<NestedBatch> batches;
+        std::deque<NestedItem> items;
+        std::uint64_t sent = 0;
+        std::uint64_t done = 0;
+    };
+    struct DepthScope {
+        int& depth;
+        explicit DepthScope(int& d) noexcept : depth(d) { ++depth; }
+        ~DepthScope() { --depth; }
+        DepthScope(const DepthScope&) = delete;
+        DepthScope& operator=(const DepthScope&) = delete;
     };
 
     std::vector<int> devices_;
@@ -190,7 +206,8 @@ class TpRuntime final : public ModelRuntime {
     std::vector<std::array<const void*, kernels::comm::k_max_ranks>> buffer_alias_;
     std::vector<cuda::Event> lead_ready_;
     int lead_depth_ = 0;
-    std::vector<NestedOp> pending_nested_;
+    int callback_depth_ = 0;
+    std::atomic<bool> aborted_{false};
     std::array<NestedQueue, kernels::comm::k_max_ranks> nested_;
     gpu::PeerGroup group_;
     TpAgree agree_;

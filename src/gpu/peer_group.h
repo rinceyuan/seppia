@@ -38,6 +38,9 @@ class PeerGroup {
     const kernels::comm::RankView& view(int rank) const {
         return views_.at(static_cast<std::size_t>(rank));
     }
+    // race: only while no collective is in flight on any rank; zeroes slots and seq counters so
+    // ranks restart in agreement after an aborted call.
+    void clear_state();
 
   private:
     void reset() noexcept;

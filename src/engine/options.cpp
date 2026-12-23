@@ -633,8 +633,13 @@ void validate_options(const Options& options) {
         if (!options.peer_gpu_ids.empty()) {
             throw std::invalid_argument("--tp-peers cannot be combined with --peer-gpus");
         }
+        std::unordered_set<int> tp_seen{options.device_index};
         for (int pid : options.tp_peer_ids) {
             if (pid < 0) throw std::invalid_argument("--tp-peers indices must be non-negative");
+            if (!tp_seen.insert(pid).second) {
+                throw std::invalid_argument(
+                    "--tp-peers must list distinct GPUs other than the primary --device");
+            }
         }
     }
     std::unordered_set<int> reclaim_seen;

@@ -118,6 +118,15 @@ PeerGroup PeerGroup::create(std::span<const int> devices, std::int64_t max_elems
     return g;
 }
 
+void PeerGroup::clear_state() {
+    for (std::size_t r = 0; r < devices_.size(); ++r) {
+        cuda::DeviceGuard guard(devices_[r]);
+        CUDA_CHECK(cudaMemset(recv_[r].data(), 0, recv_[r].bytes()));
+        CUDA_CHECK(cudaMemset(counters_[r].data(), 0, counters_[r].bytes()));
+        cuda::sync_setup(nullptr);
+    }
+}
+
 PeerGroup::~PeerGroup() noexcept { reset(); }
 
 PeerGroup::PeerGroup(PeerGroup&& other) noexcept

@@ -308,6 +308,7 @@ seppia_static_library(seppia_model_qwen4_host
   src/models/qwen4/ple.cpp
   src/models/qwen4/probe.cpp
   src/models/qwen4/prompt.cpp
+  src/models/qwen4/tp_agree.cpp
   src/models/qwen4/tp_plan.cpp
   src/models/qwen4/tp_shard.cpp
 )
@@ -1028,6 +1029,8 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu models_qwen4 tests/cpu/models/qwen4.cpp seppia_model_qwen4_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host)
   seppia_add_test(cpu models_qwen4_ple tests/cpu/models/qwen4_ple.cpp seppia_model_qwen4_host seppia_models_common_host)
   seppia_add_test(cpu models_qwen4_tp_plan tests/cpu/models/qwen4_tp_plan.cpp seppia_model_qwen4_host)
+  seppia_add_test(cpu models_qwen4_tp_agree tests/cpu/models/qwen4_tp_agree.cpp seppia_model_qwen4_host)
+  set_tests_properties(models_qwen4_tp_agree PROPERTIES LABELS "cpu;mt")
   seppia_add_test(cpu models_nemochonk tests/cpu/models/nemochonk.cpp seppia_model_nemochonk_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host seppia_text seppia_image nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_muse_glimmer tests/cpu/models/muse_glimmer.cpp seppia_model_muse_glimmer_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_deepseek_probe tests/cpu/models/deepseek_probe.cpp seppia_model_deepseek_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host seppia_text seppia_image nlohmann_json::nlohmann_json)

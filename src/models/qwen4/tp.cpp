@@ -5,7 +5,6 @@
 
 #include <bit>
 #include <cstdint>
-#include <mutex>
 
 namespace seppia::models::qwen4 {
 
@@ -14,24 +13,6 @@ TpSplit make_tp_split(const ModelConfig& global, int ranks, int rank) {
     split.geometry = tp_geometry(global, TpHeadMap::tiled);
     split.shard = plan_tp_shard(split.geometry, ranks, rank);
     return split;
-}
-
-void TpAgree::publish(std::uint64_t value) {
-    {
-        std::lock_guard lk(mu_);
-        for (int r = 1; r < ranks_; ++r) queues_[static_cast<std::size_t>(r)].push_back(value);
-    }
-    cv_.notify_all();
-}
-
-std::uint64_t TpAgree::follow(int rank) {
-    SEPPIA_CHECK(rank > 0 && rank < ranks_, "TpAgree: bad follower");
-    std::unique_lock lk(mu_);
-    auto& q = queues_[static_cast<std::size_t>(rank)];
-    cv_.wait(lk, [&] { return !q.empty(); });
-    const std::uint64_t v = q.front();
-    q.pop_front();
-    return v;
 }
 
 std::uint64_t Qwen4Runtime::tp_agree_u64(std::uint64_t value) const {
