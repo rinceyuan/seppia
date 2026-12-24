@@ -440,6 +440,7 @@ TpRuntime::TpRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                              .rank = r,
                              .ranks = n,
                              .experts = rt.tp_split()->shard.experts,
+                             .vocab = rt.tp_split()->shard.vocab,
                              .attn_cols = tp_col_spans(rt.tp_split()->shard.attn_o_cols),
                              .gdn_cols = tp_col_spans(rt.tp_split()->shard.gdn_out_cols)});
     }

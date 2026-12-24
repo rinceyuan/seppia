@@ -26,6 +26,7 @@ struct TpBinding {
     int rank = 0;
     int ranks = 1;
     Span experts{};
+    Span vocab{};
     kernels_q4::TpColSpans attn_cols{};
     kernels_q4::TpColSpans gdn_cols{};
 

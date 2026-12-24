@@ -83,6 +83,14 @@ struct TpColSpans {
 void tp_scatter_cols(const __nv_bfloat16* local, int rows, int local_cols, const TpColSpans& spans,
                      __nv_bfloat16* full, int full_cols, cudaStream_t stream);
 
+// layout: gather = [vals | ids] of [rows][ranks * top_k] f32; this rank fills its top_k slot
+// (ids shifted by id_offset, -1 kept) and zeroes the rest, so a sum across ranks gathers every
+// rank's list exactly (ids stay below 2^24).
+void tp_topk_pack(const int32_t* ids, const float* vals, int rows, int top_k, int rank, int ranks,
+                  int id_offset, float* gather, cudaStream_t stream);
+// layout: gathered f32 ids become int32; -1 becomes the empty id 0x7FFFFFFF.
+void tp_topk_unpack_ids(const float* gather_ids, int count, int32_t* ids, cudaStream_t stream);
+
 bool hc_silu_div_and_inject(const __nv_bfloat16* src, const __nv_bfloat16* raw_inject,
                             __nv_bfloat16* lo_out, float* inject_out, int tokens, int lo_dim,
                             int hc_count, bool merged_inject, cudaStream_t stream,

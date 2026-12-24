@@ -3208,8 +3208,48 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
                models::HeadPath::s8tc_q6k_topk;
     };
 
+    const auto tp_head =
+        tp_.active() ? weights::slice_rows(weights_->lm_head, static_cast<int>(tp_.vocab.begin),
+                                           static_cast<int>(tp_.vocab.count))
+                     : std::optional<weights::Dense>{};
+    const auto emit_tp_s8tc = [&](int top_k, int32_t* ids_dst, float* vals_dst) {
+        const int vocab_local = static_cast<int>(tp_.vocab.count);
+        const int lists = tp_.ranks;
+        auto ws = c.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
+            rows, tp_head->cols, vocab_local, top_k));
+        auto local_ids = c.alloc<int32_t>(rows, top_k);
+        auto local_vals = c.alloc<float>(rows, top_k);
+        auto gather = c.alloc<float>(2 * rows, lists * top_k);
+        auto merge_ids = c.alloc<int32_t>(rows, lists * top_k);
+        auto merge_vals = vals_dst != nullptr ? nn::Tensor<float>{}
+                                              : c.alloc<float>(rows, top_k);
+        const int count = rows * lists * top_k;
+        if (!c.is_measuring()) {
+            kernels::dense::s8tc_q6k_topk(final_h.data, rows, *tp_head, vocab_local, top_k,
+                                          local_ids.data, local_vals.data, ws.data, ws.bytes,
+                                          cfg_.facts, cfg_.profile.precision.paths, c.stream);
+            kernels_q4::tp_topk_pack(local_ids.data, local_vals.data, rows, top_k, tp_.rank,
+                                     lists, static_cast<int>(tp_.vocab.begin), gather.data,
+                                     c.stream);
+        }
+        tp_all_reduce(c, {.in_f32 = gather.data,
+                          .out_f32 = gather.data,
+                          .elems = static_cast<std::int64_t>(gather.numel())});
+        if (c.is_measuring()) return;
+        kernels_q4::tp_topk_unpack_ids(gather.data + count, count, merge_ids.data, c.stream);
+        kernels::dense::topk_merge_lists(gather.data, merge_ids.data, rows, lists, top_k, ids_dst,
+                                         vals_dst != nullptr ? vals_dst : merge_vals.data,
+                                         c.stream);
+    };
+
     const auto emit_pruned_or_s8tc = [&](int top_k, int32_t* ids_dst, float* vals_dst) {
         auto sc = c.scope();
+        if (tp_head.has_value() && use_s8tc_head(top_k) &&
+            kernels::dense::supports_s8tc_q6k_topk(*tp_head, rows, top_k) &&
+            tp_.vocab.count >= top_k) {
+            emit_tp_s8tc(top_k, ids_dst, vals_dst);
+            return;
+        }
         if (use_s8tc_head(top_k)) {
             auto ws = c.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
                 rows, weights_->lm_head.cols, model_.vocab_size, top_k));

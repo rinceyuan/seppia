@@ -55,6 +55,11 @@ Heretic Q4_K_M, hybrid drafter, ctx 1M, seal4 KV, decode tok/s (one card -> TP2)
   bitmasks) from `TpAgree` and ignores mutations.
 - Ranks must be on different GPUs: on one GPU a spinning collective can starve the peer's
   persistent kernels.
+- Speculative-verify head (`s8tc_q6k_topk`): each rank scores its half of the vocabulary from a
+  row slice of the replicated LM head, the per-rank top-k lists are gathered with one fp32
+  all-reduce (ids < 2^24 are exact), and every rank merges them with `dense::topk_merge_lists`.
+  The result is identical to one GPU. The 64-wide merge is an exact radix select
+  (value, then smaller id); the old serial insertion merge cost ~0.75 ms per round on sm_86.
 - KV parking / restore (tier, prefix reuse): peer ranks map their KV and QSA pool heaps for the
   lead GPU (`cuda::Heap::add_peer_access`), so `describe_page_segments` concatenates every
   rank's segments and the engine's lead-device DMA packs and unpacks them as one blob.

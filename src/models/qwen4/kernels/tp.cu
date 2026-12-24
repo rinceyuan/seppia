@@ -66,7 +66,57 @@ tp_scatter_cols_kernel(const __nv_bfloat16* __restrict__ local, int local_cols, 
     dst[j] = v;
 }
 
+__global__ void __launch_bounds__(k_threads)
+tp_topk_pack_kernel(const int32_t* __restrict__ ids, const float* __restrict__ vals, int rows,
+                    int top_k, int rank, int ranks, int id_offset, float* __restrict__ gather) {
+    const int width = ranks * top_k;
+    const int total = rows * width;
+    const int i = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (i >= total) return;
+    const int row = i / width;
+    const int j = i - row * width;
+    float v = 0.0f;
+    float id = 0.0f;
+    if (j / top_k == rank) {
+        const int src = row * top_k + (j - rank * top_k);
+        v = vals[src];
+        const int32_t raw = ids[src];
+        id = raw < 0 ? -1.0f : static_cast<float>(raw + id_offset);
+    }
+    gather[i] = v;
+    gather[total + i] = id;
+}
+
+__global__ void __launch_bounds__(k_threads)
+tp_topk_unpack_ids_kernel(const float* __restrict__ gather_ids, int count,
+                          int32_t* __restrict__ ids) {
+    const int i = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (i >= count) return;
+    const float f = gather_ids[i];
+    ids[i] = f < 0.0f ? 0x7FFFFFFF : static_cast<int32_t>(f);
+}
+
 }  // namespace
+
+void tp_topk_pack(const int32_t* ids, const float* vals, int rows, int top_k, int rank, int ranks,
+                  int id_offset, float* gather, cudaStream_t stream) {
+    const int total = rows * ranks * top_k;
+    if (total <= 0) return;
+    SEPPIA_CHECK(ids != nullptr && vals != nullptr && gather != nullptr && rank >= 0 &&
+                     rank < ranks && id_offset >= 0,
+                 "kernels_q4::tp_topk_pack: invalid args");
+    tp_topk_pack_kernel<<<static_cast<unsigned>(math::ceil_div(total, k_threads)), k_threads, 0,
+                          stream>>>(ids, vals, rows, top_k, rank, ranks, id_offset, gather);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void tp_topk_unpack_ids(const float* gather_ids, int count, int32_t* ids, cudaStream_t stream) {
+    if (count <= 0) return;
+    SEPPIA_CHECK(gather_ids != nullptr && ids != nullptr, "kernels_q4::tp_topk_unpack_ids: null");
+    tp_topk_unpack_ids_kernel<<<static_cast<unsigned>(math::ceil_div(count, k_threads)),
+                                k_threads, 0, stream>>>(gather_ids, count, ids);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void tp_mask_experts(int32_t* top_idx, float* top_wts, int count, int expert_begin,
                      int expert_end, cudaStream_t stream) {
