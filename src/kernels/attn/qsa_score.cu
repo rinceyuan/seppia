@@ -249,19 +249,30 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
     }
 
     const int grid_stride = static_cast<int>(gridDim.x) * k_score_tc_bn;
+    constexpr int k_tile_loads = (k_score_tc_bn * (k_qsa_head_dim / 16)) / k_score_tc_nt;
+    // Register double buffer: the next tile's fp8 keys are fetched while this tile computes.
+    uint4 raw_next[k_tile_loads];
+    auto fetch_tile = [&](int tile_base) {
+#pragma unroll
+        for (int u = 0; u < k_tile_loads; ++u) {
+            const int id = tid + u * k_score_tc_nt;
+            const int b = tile_base + (id >> 3);
+            raw_next[u] = make_uint4(0u, 0u, 0u, 0u);
+            if (b < n_blocks_max) {
+                const int pb = qsa_map_pool_block(block_table, max_pages, bpp_shift, bpp_mask, b);
+                raw_next[u] = __ldg(reinterpret_cast<const uint4*>(
+                    k_pool_fp8 + static_cast<std::size_t>(pb) * k_qsa_head_dim + (id & 7) * 16));
+            }
+        }
+    };
+    fetch_tile(b_first);
     for (int b_base = b_first; b_base < n_blocks_max; b_base += grid_stride) {
 #pragma unroll
-        for (int u = 0; u < (k_score_tc_bn * (k_qsa_head_dim / 16)) / k_score_tc_nt; ++u) {
+        for (int u = 0; u < k_tile_loads; ++u) {
             const int id = tid + u * k_score_tc_nt;
             const int r = id >> 3;
             const int c = id & 7;
-            const int b = b_base + r;
-            uint4 raw = make_uint4(0u, 0u, 0u, 0u);
-            if (b < n_blocks_max) {
-                const int pb = qsa_map_pool_block(block_table, max_pages, bpp_shift, bpp_mask, b);
-                raw = __ldg(reinterpret_cast<const uint4*>(
-                    k_pool_fp8 + static_cast<std::size_t>(pb) * k_qsa_head_dim + c * 16));
-            }
+            const uint4 raw = raw_next[u];
             *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_score_tc_dch>(r, 2 * c)) =
                 make_uint4(fp8x::e4m3x2_to_bf16x2(raw.x & 0xFFFFu),
                            fp8x::e4m3x2_to_bf16x2(raw.x >> 16),
@@ -273,6 +284,7 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
                            fp8x::e4m3x2_to_bf16x2(raw.w & 0xFFFFu),
                            fp8x::e4m3x2_to_bf16x2(raw.w >> 16));
         }
+        if (b_base + grid_stride < n_blocks_max) fetch_tile(b_base + grid_stride);
 
         const bool has_weights = (q_weights_bf16 != nullptr);
         float total[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
@@ -542,7 +554,18 @@ void launch_qsa_score_blocks(const QsaIndexSelect& args, int max_blocks, int gri
     } else if (args.m >= k_score_tc_min_m) {
         const int grid_y = (args.m + k_score_tc_bm - 1) / k_score_tc_bm;
         const int raw_x = (grid_blocks + k_score_tc_bn - 1) / k_score_tc_bn;
-        const int max_x = std::max(k_score_tc_max_x_decode, sms * 2);
+        // One full wave of resident CTAs: a partial second wave idles most SMs on the tail.
+        static const int occ = [] {
+            int n = 0;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, qsa_score_blocks_tc_kernel,
+                                                              k_score_tc_nt, 0) != cudaSuccess) {
+                (void)cudaGetLastError();
+                n = 0;
+            }
+            return n;
+        }();
+        const int max_x = occ > 0 ? std::max(1, (sms * occ) / grid_y)
+                                  : std::max(k_score_tc_max_x_decode, sms * 2);
         const int x_blocks = std::min(raw_x, max_x);
         const dim3 grid(static_cast<unsigned>(x_blocks), static_cast<unsigned>(grid_y));
         qsa_score_blocks_tc_kernel<<<grid, k_score_tc_nt, 0, stream>>>(
