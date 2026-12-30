@@ -415,7 +415,7 @@ TpRuntime::TpRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         RuntimeConfig rc = cfg;
         rc.tp_rank = r;
         rc.tp_ranks = n;
-        rc.vision_mode = gpu::VisionMode::off;
+        // Every rank keeps the full hidden state, so each encodes the prompt's images itself.
         ranks_[static_cast<std::size_t>(r)] = std::make_unique<Qwen4Runtime>(rc, edit::Plan{});
     };
     for (int r = 1; r < n; ++r) {

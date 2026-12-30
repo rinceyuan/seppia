@@ -68,7 +68,12 @@ class TpRuntime final : public ModelRuntime {
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override {
         return lead().kv_bytes_for(ctx_tokens);
     }
-    bool has_vision() const noexcept override { return false; }
+    bool has_vision() const noexcept override {
+        for (const auto& rank : ranks_) {
+            if (rank == nullptr || !rank->has_vision()) return false;
+        }
+        return !ranks_.empty();
+    }
     bool has_drafter() const noexcept override { return lead().has_drafter(); }
     bool pruned_unembed_active() const noexcept override { return lead().pruned_unembed_active(); }
     bool has_width(int m) const noexcept override { return lead().has_width(m); }
